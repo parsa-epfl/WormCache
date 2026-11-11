@@ -46,7 +46,7 @@ pub trait CacheModelParser<const UNIFIED_CACHE_MODEL: bool> {
     type Output: MemoryHierarchy;
 }
 
-pub trait MMUParser<const USE_FULLY_ASSOCIATIVE_L1_TLB: bool> {
+pub trait MMUParser<const ENABLE_MMU: bool, const USE_FULLY_ASSOCIATIVE_L1_TLB: bool> {
     type Output: AbstractMMU;
 }
 
@@ -82,7 +82,7 @@ use super::{
 
 pub const ALLOCATED_CORE_COUNT: usize = parameter::REAL_CORE_COUNT;
 
-impl MMUParser<true> for DummyParser {
+impl MMUParser<true, true> for DummyParser {
     type Output = mmu::FullyAssociativeL1MMU<
         AArch64,
         { parameter::ITLB_ASSO },
@@ -105,7 +105,7 @@ impl MMUParser<true> for DummyParser {
     >;
 }
 
-impl MMUParser<false> for DummyParser {
+impl MMUParser<true, false> for DummyParser {
     type Output = mmu::OrdinaryMMU<
         AArch64,
         { parameter::ITLB_ASSO },
@@ -119,7 +119,14 @@ impl MMUParser<false> for DummyParser {
     >;
 }
 
-type AArch64MMU = <DummyParser as MMUParser<{ parameter::USE_HIGHLY_ASSOCIATIVE_L1TLB }>>::Output;
+impl MMUParser<false, { parameter::USE_HIGHLY_ASSOCIATIVE_L1TLB }> for DummyParser {
+    type Output = mmu::NoMMU;
+}
+
+type AArch64MMU = <DummyParser as MMUParser<
+    { parameter::ENABLE_MMU },
+    { parameter::USE_HIGHLY_ASSOCIATIVE_L1TLB },
+>>::Output;
 
 impl DirectoryParser<true> for DummyParser {
     type Output = InfiniteDirectory<{ parameter::INFINITE_DIRECTORY_SHARED_COUNT }>;
@@ -153,6 +160,15 @@ type ParalleMemoryHierarchyUnified = hierarchy::ParallelMemoryHierarchy<
     { parameter::SHARED_CACHE_FILL_ON_DIRTY_EVICTION },
     { parameter::SHARED_CACHE_FILL_ON_REPLICA_CREATION },
     { ALLOCATED_CORE_COUNT },
+    { parameter::N_ACC },
+    { parameter::N_FILTER },
+    { parameter::PHT_SETS },
+    { parameter::PHT_WAYS },
+    { parameter::N_BLK },
+    { parameter::ROT },
+    { parameter::SEP_RDWR },
+    { parameter::SAT_CNT },
+    { parameter::PERFECT_PHT },
 >;
 
 #[allow(dead_code)]
@@ -177,6 +193,15 @@ type ParallelMemoryHierarchyHarvard = hierarchy::ParallelMemoryHierarchy<
     { parameter::SHARED_CACHE_FILL_ON_DIRTY_EVICTION },
     { parameter::SHARED_CACHE_FILL_ON_REPLICA_CREATION },
     { ALLOCATED_CORE_COUNT },
+    { parameter::N_ACC },
+    { parameter::N_FILTER },
+    { parameter::PHT_SETS },
+    { parameter::PHT_WAYS },
+    { parameter::N_BLK },
+    { parameter::ROT },
+    { parameter::SEP_RDWR },
+    { parameter::SAT_CNT },
+    { parameter::PERFECT_PHT },
 >;
 
 impl CacheModelParser<true> for DummyParser {

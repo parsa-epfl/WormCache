@@ -35,6 +35,7 @@ use std::io::Write;
 use rustc_hash::FxHashMap;
 
 use crate::{
+    debug::statistics::{EventType, Statistics},
     parameter::{self, ENABLE_STATISTICS},
     qemu_api,
     timestamp::get_ts,
@@ -72,8 +73,13 @@ unsafe extern "C" fn vcpu_mem_access(
 
             let pa = qemu_api::qemu_plugin_hwaddr_phys_addr(hw_handler);
 
-            let inst_virtual_addr = inst_virtual_addr as u64;
-            let is_os = (inst_virtual_addr >> 48) & 1 == 1;
+            let vpn = qemu_api::qemu_plugin_read_pc_vpn();
+            let pc = vpn << 12 | (inst_virtual_addr as u64 & 0xfff);
+            let is_os = (pc >> 48) & 1 == 1;
+
+            if parameter::BYPASSING_OS_SIMULATION && is_os {
+                return;
+            }
 
             let ts = get_ts();
 
@@ -89,14 +95,16 @@ unsafe extern "C" fn vcpu_mem_access(
                         } else {
                             CacheAccessType::DataRead
                         },
-                        is_os,
+                        is_os: is_os,
+                        pc: pc,
                     },
                     Some(pa),
                     ts,
                 );
             };
         } else {
-            // TODO: check the I/O event
+            Statistics::global_record(vcpu_idx, EventType::MemoryAccessToIO, true);
+            Statistics::global_record(vcpu_idx, EventType::DrainStoreBuffer, true);
         }
     }
 }
@@ -110,6 +118,11 @@ unsafe extern "C" fn vcpu_insn_exec(
     unsafe {
         let vpn = qemu_api::qemu_plugin_read_pc_vpn();
         let vaddr = vpn << 12 | (inst_virtual_addr as u64 & 0xfff);
+        let is_os = (vaddr >> 48) & 1 == 1;
+
+        if parameter::BYPASSING_OS_SIMULATION && is_os {
+            return;
+        }
 
         if (*L0_CACHE).check_and_update(vcpu_idx, vaddr) {
             return;
@@ -126,6 +139,7 @@ unsafe extern "C" fn vcpu_insn_exec(
                     va: vaddr,
                     access_type: CacheAccessType::InstructionFetch,
                     is_os: vaddr >> 63 == 1,
+                    pc: vaddr,
                 },
                 ts,
             );
@@ -188,11 +202,15 @@ impl super::super::Plugin for ParallelCacheHierarchyPlugin {
                     .unwrap_or(&"1.0".to_string())
                     .clone();
                 let warm_ratio: f64 = warm_ratio.parse().unwrap();
+                let raw_ckpt_fmt = options
+                    .get("raw_ckpt_fmt")
+                    .map(|x| x.parse::<bool>().unwrap())
+                    .unwrap_or(false);
                 println!(
-                    "Pure fill mode is enabled. The cache will be warmed up with the prefix: {}, warm ratio: {}",
-                    prefix, warm_ratio
+                    "Pure fill mode is enabled. The cache will be warmed up with the prefix: {}, warm ratio: {}, raw_ckpt_fmt: {}",
+                    prefix, warm_ratio, raw_ckpt_fmt
                 );
-                pure_fill::init(&prefix, warm_ratio);
+                pure_fill::init(&prefix, warm_ratio, raw_ckpt_fmt);
             }
         }
 
@@ -320,6 +338,18 @@ impl super::super::Plugin for ParallelCacheHierarchyPlugin {
             // if parameter::REAL_CORE_COUNT < parameter::CORE_COUNT {
             // (*DUMMY_PLUGIN).deserialize(name, 1);
             // }
+        }
+    }
+
+    fn serialize_par(name: &str) {
+        unsafe {
+            (*PLUGIN).serialize_par(name, 0);
+        }
+    }
+
+    fn deserialize_par(name: &str) {
+        unsafe {
+            (*PLUGIN).deserialize_par(name, 0);
         }
     }
 }

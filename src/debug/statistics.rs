@@ -37,8 +37,41 @@ use std::{cell::UnsafeCell, io::Write};
 use std::{ffi, thread};
 
 use crate::parameter::{CORE_COUNT, ENABLE_STATISTICS};
-use crate::qemu_api;
+use crate::qemu_api::{self, qemu_plugin_exposed_statistics, qemu_plugin_get_exposed_statistics};
 use crate::util::get_monotonic_ts;
+
+/// Global array of pointers to QEMU exposed statistics (one per core)
+/// These are populated during plugin initialization and allow direct
+/// counter updates without function call overhead.
+static mut QEMU_STAT_PTRS: [*mut qemu_plugin_exposed_statistics; CORE_COUNT] =
+    [std::ptr::null_mut(); CORE_COUNT];
+
+/// Initialize the QEMU statistics pointers for a specific core.
+/// This should be called during vCPU initialization.
+pub fn init_qemu_stat_ptr(core_id: u32) {
+    if (core_id as usize) < CORE_COUNT {
+        unsafe {
+            QEMU_STAT_PTRS[core_id as usize] = qemu_plugin_get_exposed_statistics(core_id);
+        }
+    }
+}
+
+/// Inline function to record a statistic to QEMU's exposed statistics structure.
+/// This has minimal overhead (~3-5 cycles) due to direct pointer access.
+#[inline(always)]
+pub fn record_qemu_stat(core_id: u32, event: EventType, increments: u32) {
+    if let Some(offset) = event.to_qemu_offset() {
+        unsafe {
+            let stat_ptr = QEMU_STAT_PTRS[core_id as usize];
+            if !stat_ptr.is_null() {
+                let field_ptr = (stat_ptr as *mut u8).add(offset) as *mut u32;
+                // *field_ptr += 1;
+                let value = field_ptr.read_volatile();
+                field_ptr.write_volatile(value + increments);
+            }
+        }
+    }
+}
 
 #[derive(EnumCount, EnumIter, Display, Debug, Clone, Copy)]
 pub enum EventType {
@@ -49,10 +82,14 @@ pub enum EventType {
     InstructionAccess,
     DataAccess,
 
-    PrivateICacheMiss,
-    PrivateDCacheMiss,
     PrivateCacheMiss,
-    PrivateCacheMissDueToPTW,
+
+    PrivateICacheMiss,
+
+    PrivateDCacheMiss,
+    PrivateDCacheMissDueToPTW,
+    PrivateDCacheMissDueToLoad,
+    PrivateDCacheMissDueToStore,
 
     PrivateCacheMissTriggerCoherenceDueToFetch, // All misses that involve the coherence activity (GetS, GetX)
     PrivateCacheMissTriggerCoherenceDueToRead, // All misses that involve the coherence activity (GetS, GetX)
@@ -98,6 +135,102 @@ pub enum EventType {
     // - For indirect branch, it is a miss if the target prediction is wrong.
     // - For return, it is a miss if the target prediction (provided by the RAS) is wrong.
     WaitForInterrupt,
+    PfL1,
+    PfL2,
+    PfMem,
+    PfUnk,
+    PfN,
+    Pf0,
+    Pf1,
+    Pf2,
+    Pf3,
+    Pf4,
+    Pf5,
+    Pf6,
+    Pf7,
+    Pf8,
+    Pf9,
+    Pf10,
+    Pf11,
+    Pf12,
+    Pf13,
+    Pf14,
+    Pf15,
+    Pf16,
+    Pf17,
+    Pf18,
+    Pf19,
+    Pf20,
+    Pf21,
+    Pf22,
+    Pf23,
+    Pf24,
+    Pf25,
+    Pf26,
+    Pf27,
+    Pf28,
+    Pf29,
+    Pf30,
+    Pf31,
+    Prefetches,
+    UselessPrefetches,
+    UnknownPrefetches,
+    WaitForEvent,
+    CompareAndSwap,
+    AcquireMemoryInstruction,
+
+    // Some events from QEMU:
+    VirtIOBlkRead,        // ID = 0
+    VirtIOBlkWrite,       // ID = 1
+    VirtIOComplete,       // ID = 2
+    ExceptionLevelChange, // ID = 3, from QEMU.
+    IdleNanoSecond, // ID = 4, from QEMU, the time spent in idle state (e.g., waiting for interrupt) in nanosecond.
+
+    MemoryAccessToIO, // This is a memory access that goes to the IO device, which can be captured by QEMU and has a significant performance impact.
+
+    // Some metrics for IPC modeling.
+    InstructionFetchHopCount,
+    ReadHopCount,
+    WriteHopCount,
+
+    // Some events that wait for the empty of store buffer.
+    // mainly including the fence instructions, memory access with side effect, and the memory access with acquire semantics.
+    DrainStoreBuffer,
+
+    // Some events require drain the pipeline, e.g., like exception, interrupts, and instruction barrier in ARM.
+    DrainPipeline,
+
+    // User-mode and kernel-mode instruction counts for IPC modeling.
+    InstructionUser,
+    InstructionKernel,
+
+    // Number of target memory pages loaded on demabd
+    OnDemandPageLoading,
+
+    // Causality violation counters
+    SharedMemoryCausalityViolation,
+    InterruptCausalityViolation,
+    InterruptDelayedWithCausality,
+}
+
+impl EventType {
+    /// Returns the byte offset into `qemu_plugin_exposed_statistics` for this event type.
+    /// Returns `None` if the event does not map to a QEMU-exposed statistic.
+    ///
+    /// This uses a match statement which the compiler optimizes into a jump table,
+    /// providing O(1) lookup without branching.
+    #[inline(always)]
+    pub fn to_qemu_offset(self) -> Option<usize> {
+        match self {
+            EventType::PrivateICacheMiss => Some(0),
+            EventType::PrivateDCacheMiss => Some(4),
+            EventType::SharedCacheMiss => Some(8),
+            EventType::BPMiss => Some(12),
+            EventType::DrainStoreBuffer => Some(16),
+            EventType::Instruction => Some(20),
+            _ => None,
+        }
+    }
 }
 
 #[repr(align(64))]
@@ -125,6 +258,18 @@ impl PerCoreStatistics {
                 self.counters[index + 1] += increment;
             } else {
                 self.counters[index] += increment;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn decrease_by(&mut self, event: EventType, is_os: bool, decrement: u64) {
+        if ENABLE_STATISTICS {
+            let index = (event as usize) * 2;
+            if is_os {
+                self.counters[index + 1] = self.counters[index + 1].saturating_sub(decrement);
+            } else {
+                self.counters[index] = self.counters[index].saturating_sub(decrement);
             }
         }
     }
@@ -193,6 +338,15 @@ impl Statistics {
     }
 
     #[inline]
+    pub fn decrease_by(&self, core_id: u32, event: EventType, is_os: bool, decrement: u64) {
+        if ENABLE_STATISTICS {
+            unsafe {
+                (*self.per_core[core_id as usize].get()).decrease_by(event, is_os, decrement);
+            }
+        }
+    }
+
+    #[inline]
     pub fn set(&self, core_id: u32, event: EventType, is_os: bool, value: u64) {
         if ENABLE_STATISTICS {
             unsafe {
@@ -231,11 +385,22 @@ impl Statistics {
     #[inline]
     pub fn global_record(core_id: u32, event: EventType, is_os: bool) {
         GLOBAL_STATISTICS.record(core_id, event, is_os);
+        // Also record to QEMU's exposed statistics for performance modeling
+        record_qemu_stat(core_id, event, 1);
     }
 
     #[inline]
     pub fn global_record_by(core_id: u32, event: EventType, is_os: bool, increment: u64) {
         GLOBAL_STATISTICS.record_by(core_id, event, is_os, increment);
+        // For increment > 1, we record once to QEMU stats (it's an approximation)
+        if increment > 0 {
+            record_qemu_stat(core_id, event, increment as u32);
+        }
+    }
+
+    #[inline]
+    pub fn global_decrease_by(core_id: u32, event: EventType, is_os: bool, decrement: u64) {
+        GLOBAL_STATISTICS.decrease_by(core_id, event, is_os, decrement);
     }
 
     #[inline]
@@ -315,24 +480,84 @@ pub fn create_thread_for_periodic_log() {
     });
 }
 
+pub unsafe extern "C" fn qemu_record_certain_statistics(
+    cpu_idx: u64,
+    event_id: u64,
+    increments: u64,
+) {
+    assert!(event_id < 6);
+    if event_id == 0 {
+        Statistics::global_record_by(cpu_idx as u32, EventType::VirtIOBlkRead, false, increments);
+    } else if event_id == 1 {
+        Statistics::global_record_by(cpu_idx as u32, EventType::VirtIOBlkWrite, false, increments);
+    } else if event_id == 2 {
+        Statistics::global_record_by(cpu_idx as u32, EventType::VirtIOComplete, false, increments);
+    } else if event_id == 3 {
+        Statistics::global_record_by(
+            cpu_idx as u32,
+            EventType::ExceptionLevelChange,
+            false,
+            increments,
+        );
+
+        // drain pipeline will happen.
+        Statistics::global_record_by(cpu_idx as u32, EventType::DrainPipeline, false, increments);
+    } else if event_id == 4 {
+        Statistics::global_record_by(cpu_idx as u32, EventType::IdleNanoSecond, true, increments);
+    } else if event_id == 5 {
+        Statistics::global_record_by(
+            cpu_idx as u32,
+            EventType::OnDemandPageLoading,
+            false,
+            increments,
+        );
+    }
+}
+
 unsafe extern "C" fn user_vcpu_insn_exec(
     vcpu_idx: u32,
     size: *mut ffi::c_void, // the size of the basic block
 ) {
+    let size = size as usize;
     Statistics::global_record_by(vcpu_idx, EventType::Instruction, false, size as u64);
+    record_qemu_stat(vcpu_idx, EventType::InstructionUser, size as u32);
 }
 
 unsafe extern "C" fn kernel_vcpu_insn_exec(
     vcpu_idx: u32,
     size: *mut ffi::c_void, // the size of the basic block
 ) {
+    let size = size as usize;
     Statistics::global_record_by(vcpu_idx, EventType::Instruction, true, size as u64);
+    record_qemu_stat(vcpu_idx, EventType::InstructionKernel, size as u32);
+}
+
+unsafe extern "C" fn acquire_memory_insn_exec(vcpu_idx: u32, userdata: *mut ffi::c_void) {
+    // Extract is_os from user data (bit 0: 0=user, 1=kernel/OS)
+    let is_os = (userdata as u64) & 1 != 0;
+    Statistics::global_record(vcpu_idx, EventType::AcquireMemoryInstruction, is_os);
+    Statistics::global_record(vcpu_idx, EventType::DrainStoreBuffer, is_os);
+}
+
+unsafe extern "C" fn dsb_insn_exec(vcpu_idx: u32, userdata: *mut ffi::c_void) {
+    // Extract is_os from user data (bit 0: 0=user, 1=kernel/OS)
+    let is_os = (userdata as u64) & 1 != 0;
+    // Record DSB instruction - using DrainStoreBuffer event since DSB drains the store buffer
+    Statistics::global_record(vcpu_idx, EventType::DrainStoreBuffer, is_os);
+}
+
+unsafe extern "C" fn isb_insn_exec(vcpu_idx: u32, userdata: *mut ffi::c_void) {
+    // Extract is_os from user data (bit 0: 0=user, 1=kernel/OS)
+    let is_os = (userdata as u64) & 1 != 0;
+    // Record ISB instruction - using DrainPipeline event since ISB drains the pipeline
+    Statistics::global_record(vcpu_idx, EventType::DrainPipeline, is_os);
 }
 
 pub unsafe extern "C" fn on_translation_instructions(tb: *mut qemu_api::qemu_plugin_tb) {
     unsafe {
         let first_instruction = qemu_api::qemu_plugin_tb_get_insn(tb, 0);
         let size = qemu_api::qemu_plugin_tb_n_insns(tb);
+        assert!(size <= u32::MAX as usize);
         // I need to get the first instruction's PC to see if it is a user or kernel space.
         let pc = qemu_api::qemu_plugin_insn_vaddr(first_instruction);
         if pc & 0x8000_0000_0000_0000 == 0 {
@@ -350,6 +575,65 @@ pub unsafe extern "C" fn on_translation_instructions(tb: *mut qemu_api::qemu_plu
                 qemu_api::qemu_plugin_cb_flags_QEMU_PLUGIN_CB_NO_REGS,
                 size as *mut ffi::c_void,
             );
+        }
+
+        // Check each instruction in the translation block for acquire semantics, DSB, and ISB
+        let n_insns = qemu_api::qemu_plugin_tb_n_insns(tb);
+        for i in 0..n_insns {
+            let insn = qemu_api::qemu_plugin_tb_get_insn(tb, i);
+            let insn_data_ptr = qemu_api::qemu_plugin_insn_data(insn);
+            let insn_size = qemu_api::qemu_plugin_insn_size(insn);
+            let insn_pc = qemu_api::qemu_plugin_insn_vaddr(insn);
+
+            // Determine if instruction is in OS/kernel space (bit 63 set)
+            let is_os = (insn_pc & 0x8000_0000_0000_0000) != 0;
+            // Encode is_os in user data (bit 0: 0=user, 1=kernel/OS)
+            let os_bit = if is_os { 1u64 } else { 0u64 };
+
+            // ARM64 instructions are always 4 bytes
+            if insn_size == 4 {
+                let insn_bytes = std::slice::from_raw_parts(insn_data_ptr as *const u8, 4);
+                let insn_word = u32::from_le_bytes([
+                    insn_bytes[0],
+                    insn_bytes[1],
+                    insn_bytes[2],
+                    insn_bytes[3],
+                ]);
+
+                // Check for acquire semantics
+                if crate::components::communication::aarch64_decoder::is_acquire_memory_instruction(
+                    insn_word,
+                ) {
+                    qemu_api::qemu_plugin_register_vcpu_insn_exec_cb(
+                        insn,
+                        Some(acquire_memory_insn_exec),
+                        qemu_api::qemu_plugin_cb_flags_QEMU_PLUGIN_CB_NO_REGS,
+                        os_bit as *mut ffi::c_void,
+                    );
+                }
+
+                // Check for DSB instructions
+                if crate::components::communication::aarch64_decoder::is_dsb_instruction(insn_word)
+                {
+                    qemu_api::qemu_plugin_register_vcpu_insn_exec_cb(
+                        insn,
+                        Some(dsb_insn_exec),
+                        qemu_api::qemu_plugin_cb_flags_QEMU_PLUGIN_CB_NO_REGS,
+                        os_bit as *mut ffi::c_void,
+                    );
+                }
+
+                // Check for ISB instructions
+                if crate::components::communication::aarch64_decoder::is_isb_instruction(insn_word)
+                {
+                    qemu_api::qemu_plugin_register_vcpu_insn_exec_cb(
+                        insn,
+                        Some(isb_insn_exec),
+                        qemu_api::qemu_plugin_cb_flags_QEMU_PLUGIN_CB_NO_REGS,
+                        os_bit as *mut ffi::c_void,
+                    );
+                }
+            }
         }
     }
 }
