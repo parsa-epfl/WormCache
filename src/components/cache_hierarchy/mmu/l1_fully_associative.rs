@@ -1,4 +1,33 @@
-use serde::{Deserialize, Serialize};
+// BSD 3-Clause License
+//
+// Copyright (c) 2024, Parallel Systems Architecture Laboratory (PARSA), EPFL.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the PARSA, EPFL
+//    nor the names of its contributors may be used to endorse or promote
+//    products derived from this software without specific prior written
+//    permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::{arch, parameter};
 
@@ -9,7 +38,7 @@ use super::{
     tlb::{self, AddressSpaceID, FullyAssociativeTLB, TLB},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 #[repr(align(64))]
 pub struct FullyAssociativeL1MMU<
     ARCH: arch::ISA,
@@ -190,11 +219,32 @@ impl<
         self.stlb.flush(mode);
     }
 
-    fn serialize(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap()
+    fn serialize(&self) -> crate::checkpoint::helpers::MMUHelper {
+        use crate::checkpoint::helpers::*;
+
+        crate::checkpoint::helpers::MMUHelper::FullyAssociativeL1MMU(FullyAssociativeL1MMUHelper {
+            l0_itlb: (self.l0_itlb.0, self.l0_itlb.1.into(), self.l0_itlb.2),
+            stlb: self.stlb.to_checkpoint_helper(),
+            itlb: FullyAssociativeTLBHelper::from(&self.itlb),
+            dtlb: FullyAssociativeTLBHelper::from(&self.dtlb),
+            htbl_2m: HugeTLBHelper::from_hashmap(&self.htbl_2m),
+            htbl_1g: HugeTLBHelper::from_hashmap(&self.htbl_1g),
+        })
     }
 
-    fn deserialize(&mut self, value: serde_json::Value) {
-        *self = serde_json::from_value(value).unwrap();
+    fn deserialize(&mut self, value: crate::checkpoint::helpers::MMUHelper) {
+        use crate::checkpoint::helpers::MMUHelper;
+
+        match value {
+            MMUHelper::FullyAssociativeL1MMU(helper) => {
+                self.l0_itlb = (helper.l0_itlb.0, helper.l0_itlb.1.into(), helper.l0_itlb.2);
+                self.stlb = TLB::from_checkpoint_helper(helper.stlb);
+                self.itlb = helper.itlb.into_fully_associative_tlb();
+                self.dtlb = helper.dtlb.into_fully_associative_tlb();
+                self.htbl_2m = helper.htbl_2m.into_hashmap();
+                self.htbl_1g = helper.htbl_1g.into_hashmap();
+            }
+            _ => panic!("Expected FullyAssociativeL1MMU helper, got different variant"),
+        }
     }
 }

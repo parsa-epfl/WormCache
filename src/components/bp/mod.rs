@@ -36,15 +36,21 @@ use std::io::Write;
 use super::Plugin;
 use crate::{parameter, qemu_api};
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use rayon::prelude::*;
+
 use zstd::{Decoder, Encoder};
+
 
 // Use Arena to allocate the BranchMetaData.
 // https://crates.io/crates/bumpalo
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(
+    Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize,
+)]
 pub enum BranchType {
     NonBranch = 0,
     Conditional = 1,
@@ -111,14 +117,34 @@ const ALLOCATED_CORE: usize = parameter::REAL_CORE_COUNT;
 
 static mut FETCH_UNIT: *mut fetch::FetchUnit<{ ALLOCATED_CORE }> = std::ptr::null_mut();
 
+/**
+ * Whether to record BBV inside the fetch unit.
+ *
+ * By default, this should be turned off for serious performance measurement.
+ */
+const RECORDING_BBV: bool = false;
+
+mod bbv;
+
+static mut BBV_RECORDER: *mut bbv::BBVRecorder<{ ALLOCATED_CORE }> = std::ptr::null_mut();
+
 unsafe extern "C" fn branch_resolved_cb(vcpu_index: u32, pc: u64, target: u64, flags: u32) {
     unsafe {
+        if parameter::BYPASSING_OS_SIMULATION && (pc >> 48) != 0 {
+            // Fine, this is an OS simulation code. We can bypass it.
+            return;
+        }
+
         if vcpu_index >= parameter::REAL_CORE_COUNT as u32 {
             return;
         }
 
         let result = BranchResolutionResult::from_u32(flags);
-        (*FETCH_UNIT).train(vcpu_index as usize, pc, result, target)
+        (*FETCH_UNIT).train(vcpu_index as usize, pc, result, target);
+
+        if RECORDING_BBV {
+            (*BBV_RECORDER).record(vcpu_index as usize, target);
+        }
     }
 }
 
@@ -143,6 +169,10 @@ impl Plugin for BranchPredictorPlugin {
 
         unsafe {
             FETCH_UNIT = Box::into_raw(Box::new(fetch::FetchUnit::new()));
+
+            if RECORDING_BBV {
+                BBV_RECORDER = Box::into_raw(Box::new(bbv::BBVRecorder::new()));
+            }
         }
     }
 
@@ -151,41 +181,98 @@ impl Plugin for BranchPredictorPlugin {
     }
 
     fn serialize(name: &str) {
-        // open a file
-        let mut file = std::fs::File::create(format!("{}/fetch.json.zstd", name)).unwrap();
+        use crate::parameter::USE_RKYV_SERIALIZATION;
 
-        let mut file = Encoder::new(&mut file, 0).unwrap();
+        let helper = unsafe { (*FETCH_UNIT).to_checkpoint_helper() };
 
-        // write the content
-        let json = serde_json::to_string(unsafe { &(*FETCH_UNIT) }).unwrap();
-        file.write_all(json.as_bytes()).unwrap();
+        if USE_RKYV_SERIALIZATION {
+            let file = std::fs::File::create(format!("{}/fetch.rkyv.zstd", name)).unwrap();
+            let mut encoder = Encoder::new(file, 0).unwrap();
 
-        file.finish().unwrap();
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&helper).unwrap();
+            encoder.write_all(&bytes).unwrap();
+            encoder.finish().unwrap();
+        } else {
+            let file = std::fs::File::create(format!("{}/fetch.json.zstd", name)).unwrap();
+            let mut encoder = Encoder::new(file, 0).unwrap();
 
-        // unsafe {
-        //     (*FETCH_UNIT).dump_training_trace(name);
-        // }
+            serde_json::to_writer(&mut encoder, &helper).unwrap();
+            encoder.finish().unwrap();
+        }
+
+        if RECORDING_BBV {
+            unsafe {
+                (*BBV_RECORDER).save_and_clear(name);
+            }
+        }
     }
 
     fn deserialize(name: &str) {
-        // open a file
-        let file = std::fs::File::open(format!("{}/fetch.json.zstd", name));
+        use crate::checkpoint::helpers::FetchUnitHelper;
+        use crate::parameter::USE_RKYV_SERIALIZATION;
 
-        if file.is_err() {
-            println!("Cannot load the fetch unit state. Error: {:?}", file.err());
-            return;
+        if USE_RKYV_SERIALIZATION {
+            let file = std::fs::File::open(format!("{}/fetch.rkyv.zstd", name));
+
+            if file.is_err() {
+                return;
+            }
+
+            let file = file.unwrap();
+            let mut decoder = Decoder::new(file).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut bytes).unwrap();
+
+            let helper: FetchUnitHelper =
+                rkyv::from_bytes::<FetchUnitHelper, rkyv::rancor::Error>(&bytes).unwrap();
+            unsafe {
+                *FETCH_UNIT = fetch::FetchUnit::from_checkpoint_helper(helper);
+            }
+        } else {
+            let file = std::fs::File::open(format!("{}/fetch.json.zstd", name));
+
+            if file.is_err() {
+                return;
+            }
+
+            let file = file.unwrap();
+            let decoder = Decoder::new(file).unwrap();
+
+            let helper: FetchUnitHelper = serde_json::from_reader(decoder).unwrap();
+            unsafe {
+                *FETCH_UNIT = fetch::FetchUnit::from_checkpoint_helper(helper);
+            }
+        }
+    }
+
+    fn serialize_par(name: &str) {
+        use crate::CHECKPOINT_POOL;
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
+
+        CHECKPOINT_POOL.get().unwrap().install(|| {
+            (0..CHECKPOINT_POOL_SIZE).into_par_iter().for_each(|worker_id| {
+                unsafe { (*FETCH_UNIT).serialize_worker(worker_id, name) };
+            });
+        });
+
+        if RECORDING_BBV {
+            unsafe {
+                (*BBV_RECORDER).save_and_clear(name);
+            }
         }
 
-        let file = file.unwrap();
+        println!("Parallel BP checkpoint serialization complete.");
+    }
 
-        let file = Decoder::new(file).unwrap();
+    fn deserialize_par(name: &str) {
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
 
-        // read the content
-        let reader = std::io::BufReader::new(file);
-
-        // Deserialize the content
-        let mut reader = serde_json::Deserializer::from_reader(reader);
-
-        Deserialize::deserialize_in_place(&mut reader, unsafe { &mut (*FETCH_UNIT) }).unwrap();
+        let mut loaded = true;
+        for worker_id in 0..CHECKPOINT_POOL_SIZE {
+            unsafe { loaded &= (*FETCH_UNIT).deserialize_worker(worker_id, name) };
+        }
+        if loaded {
+            println!("Loaded fetch from checkpoint");
+        }
     }
 }

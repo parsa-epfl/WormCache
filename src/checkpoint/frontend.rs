@@ -1,6 +1,37 @@
-use crate::components::bp::fetch::{
-    btb::BTBEntry,
-    tage::{self, *},
+// BSD 3-Clause License
+//
+// Copyright (c) 2024, Parallel Systems Architecture Laboratory (PARSA), EPFL.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the PARSA, EPFL
+//    nor the names of its contributors may be used to endorse or promote
+//    products derived from this software without specific prior written
+//    permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+use crate::{
+    checkpoint::helpers::{BTBHelper, FetchUnitHelper, TAGEHelper},
+    components::bp::fetch::tage::*,
 };
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
@@ -18,13 +49,8 @@ struct FlexusBTBEntry {
     ts: u64, // for debugging
 }
 
-#[derive(Serialize, Deserialize)]
-struct BTBProxy {
-    array: Vec<Vec<BTBEntry>>,
-}
-
 fn serialize_a_btb(
-    btb_proxy: BTBProxy,
+    btb_proxy: BTBHelper,
     flexus_configuration: &FlexusParameter,
 ) -> Vec<Vec<FlexusBTBEntry>> {
     assert!(btb_proxy.array.len() % flexus_configuration.btb_sets == 0);
@@ -91,8 +117,6 @@ fn serialize_a_btb(
 
 #[derive(Serialize, Deserialize)]
 struct FlexusTAGEPredictorState {
-    #[serde(rename = "PWIN")]
-    pub pwin: i32,
     #[serde(rename = "TICK")]
     pub tick: i32,
     #[serde(rename = "SEED")]
@@ -126,11 +150,8 @@ struct FlexusTAGEPredictorState {
     pub m: Vec<usize>,
 }
 
-fn serialize_a_tage(
-    tage: crate::components::bp::fetch::tage::TAGEPredictor,
-) -> FlexusTAGEPredictorState {
+fn serialize_a_tage(tage: TAGEHelper) -> FlexusTAGEPredictorState {
     FlexusTAGEPredictorState {
-        pwin: 0,
         tick: tage.tick,
         seed: tage.seed,
         phist: tage.phist,
@@ -154,21 +175,64 @@ fn serialize_a_tage(
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct PerCoreFetchUnitProxy {
-    btb: BTBProxy,
-    tage: tage::TAGEPredictor,
-}
+pub fn process_frontend(
+    checkpoint_folder: &String,
+    flexus_configuration: &FlexusParameter,
+    output_folder: &String,
+) {
+    let (is_rkyv, frontend_checkpoints) =
+        crate::checkpoint::detect_checkpoint_files(checkpoint_folder, "fetch");
+    assert!(!frontend_checkpoints.is_empty(), "No fetch checkpoint file found");
 
-#[derive(Serialize, Deserialize)]
-struct FlexusFetchUnit {
-    private_units: Vec<PerCoreFetchUnitProxy>,
-}
-
-impl FlexusFetchUnit {
-    pub fn export(self, folder_name: &String, flexus_configuration: &FlexusParameter) {
-        for (core_id, unit) in self.private_units.into_iter().enumerate() {
-            let file_name = format!("{}/{:03}-bpred.json", folder_name, core_id);
+    if frontend_checkpoints.len() > 1 {
+        println!(
+            "Frontend checkpoint is detected (parallel, {} workers, {}).",
+            frontend_checkpoints.len(),
+            if is_rkyv { "rkyv" } else { "JSON" }
+        );
+        let mut private_units = Vec::new();
+        for file_name in &frontend_checkpoints {
+            let path = format!("{}/{}", checkpoint_folder, file_name);
+            let bytes = crate::util::read_compressed(&path);
+            let worker: FetchUnitHelper = if is_rkyv {
+                rkyv::from_bytes::<FetchUnitHelper, rkyv::rancor::Error>(&bytes).unwrap()
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            private_units.extend(worker.private_units);
+        }
+        let combined = FetchUnitHelper { private_units };
+        // Export each core's fetch unit
+        for (core_id, unit) in combined.private_units.into_iter().enumerate() {
+            let file_name = format!("{}/{:03}-bpred.json", output_folder, core_id);
+            let file = std::fs::File::create(&file_name).unwrap();
+            serde_json::to_writer(
+                file,
+                &json!({
+                    "btb": serialize_a_btb(unit.btb, flexus_configuration),
+                    "tage": serialize_a_tage(unit.tage),
+                }),
+            )
+            .unwrap();
+            println!("Core {}'s fetch unit is exported to {}", core_id, file_name);
+        }
+    } else {
+        let frontend_checkpoint = &frontend_checkpoints[0];
+        println!(
+            "Frontend checkpoint is detected ({}). Filename: {}",
+            if is_rkyv { "rkyv" } else { "JSON" },
+            frontend_checkpoint
+        );
+        let path = format!("{}/{}", checkpoint_folder, frontend_checkpoint);
+        let bytes = crate::util::read_compressed(&path);
+        let helper: FetchUnitHelper = if is_rkyv {
+            rkyv::from_bytes::<FetchUnitHelper, rkyv::rancor::Error>(&bytes).unwrap()
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        // Export each core's fetch unit
+        for (core_id, unit) in helper.private_units.into_iter().enumerate() {
+            let file_name = format!("{}/{:03}-bpred.json", output_folder, core_id);
             let file = std::fs::File::create(&file_name).unwrap();
             serde_json::to_writer(
                 file,
@@ -181,38 +245,4 @@ impl FlexusFetchUnit {
             println!("Core {}'s fetch unit is exported to {}", core_id, file_name);
         }
     }
-}
-pub fn process_frontend(
-    checkpoint_folder: &String,
-    flexus_configuration: &FlexusParameter,
-    output_folder: &String,
-) {
-    // find the frontend checkpoint.
-    let frontend_checkpoint = std::fs::read_dir(checkpoint_folder)
-        .unwrap()
-        .filter_map(|entry| {
-            let entry = entry.unwrap();
-            let file_name = entry.file_name().into_string().unwrap();
-            if file_name.ends_with("fetch.json.zstd") {
-                Some(file_name)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<String>>();
-
-    assert_eq!(frontend_checkpoint.len(), 1);
-    println!(
-        "Frontend checkpoint is detected. Filename: {}",
-        frontend_checkpoint[0]
-    );
-
-    let file =
-        std::fs::File::open(format!("{}/{}", checkpoint_folder, frontend_checkpoint[0])).unwrap();
-
-    let file = zstd::Decoder::new(file).unwrap();
-
-    let unit: FlexusFetchUnit = serde_json::from_reader(file).unwrap();
-
-    unit.export(output_folder, flexus_configuration);
 }

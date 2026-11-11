@@ -1,3 +1,34 @@
+// BSD 3-Clause License
+//
+// Copyright (c) 2024, Parallel Systems Architecture Laboratory (PARSA), EPFL.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the PARSA, EPFL
+//    nor the names of its contributors may be used to endorse or promote
+//    products derived from this software without specific prior written
+//    permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 use std::panic;
 
 use crate::{
@@ -6,29 +37,44 @@ use crate::{
         common::{
             CacheAccessType, CacheHierarchyAccessResult, Directory, DirectorySet, PrivateCache,
             PrivateCacheEvictedSlot, PrivateCachePokeResult, SharedCache, SharedCacheAccessRequest,
-            SharedCacheAccessSource, SharedCacheLookupResult,
+            SharedCacheAccessSource, SharedCacheLookupResult, calculate_hop_count,
         },
         mmu::{AbstractMMU, MMUFlushMode, MMUTranslationResult},
     },
     debug::{
         cache_line_history::{CacheLineCoherenceHistory, CacheOperationType},
+        noc_traffic::{AccessReason, NocTraffic},
         statistics::{EventType, Statistics},
     },
-    parameter::{CACHE_LINE_SIZE, ENABLE_EXCLUSIVE_CACHE_STATE},
+    parameter::{
+        self, CACHE_LINE_SIZE, ENABLE_EXCLUSIVE_CACHE_STATE, RECORD_ON_CHIP_NETWORK_HOP,
+        SMS_PREFETCHING,
+    },
 };
+
+use rayon::prelude::*;
 
 use super::ParallelMemoryHierarchy;
 
 impl<
     MMU: AbstractMMU,
-    PCache: PrivateCache,
-    SCache: SharedCache,
+    PCache: PrivateCache + Sync,
+    SCache: SharedCache + Sync,
     Dir: Directory,
     const FILL_SCACHE_ON_FILLING_PCACHE: bool,
     const FILL_SCACHE_ON_PCACHE_EVICTION: bool,
     const FILL_SCACHE_ON_PCACHE_WRITEBACK: bool,
     const FILL_SCACHE_ON_PCACHE_REPLICA_CREATION: bool,
     const CORE_COUNT: usize,
+    const N_ACC: usize,
+    const N_FILTER: usize,
+    const PHT_SETS: usize,
+    const PHT_WAYS: usize,
+    const N_BLK: usize,
+    const ROT: bool,
+    const SEP_RDWR: bool,
+    const SAT_CNT: bool,
+    const PERFECT_PHT: bool,
 > MemoryHierarchy
     for ParallelMemoryHierarchy<
         MMU,
@@ -40,13 +86,138 @@ impl<
         FILL_SCACHE_ON_PCACHE_WRITEBACK,
         FILL_SCACHE_ON_PCACHE_REPLICA_CREATION,
         CORE_COUNT,
+        N_ACC,
+        N_FILTER,
+        PHT_SETS,
+        PHT_WAYS,
+        N_BLK,
+        ROT,
+        SEP_RDWR,
+        SAT_CNT,
+        PERFECT_PHT,
     >
 {
+    fn prefetch_blocks(&self, request: &CacheBlockRequest, ts: u64) {
+        let core_id = request.core_id as usize;
+        let addrs = self.pht.lookup(&request, ts);
+        let mut cnt: u64 = 0;
+        for addr in &addrs {
+            if *addr == request.block_id {
+                continue;
+            }
+            let mut set = self.pf_blocks[core_id].lock();
+            set.insert(*addr);
+            drop(set);
+
+            let r = CacheBlockRequest {
+                core_id: request.core_id,
+                block_id: *addr,
+                access_type: request.get_prefetch_type(),
+                is_os: request.is_os,
+                pc: request.pc,
+            };
+            let (ret, _) = self.access_memory_pblock_id(&r, ts);
+            match ret {
+                CacheHierarchyAccessResult::HitInSelfPrivateCache => {
+                    Statistics::global_record(request.core_id, EventType::PfL1, request.is_os);
+                }
+                CacheHierarchyAccessResult::HitInSharedCache => {
+                    Statistics::global_record(request.core_id, EventType::PfL2, request.is_os);
+                }
+                CacheHierarchyAccessResult::Miss => {
+                    Statistics::global_record(request.core_id, EventType::PfMem, request.is_os);
+                }
+                _ => {
+                    Statistics::global_record(request.core_id, EventType::PfUnk, request.is_os);
+                }
+            }
+            cnt += 1;
+        }
+        self.pf_stats[core_id].lock().0 += cnt as usize;
+        Statistics::global_record_by(request.core_id, EventType::UnknownPrefetches, false, cnt);
+        Statistics::global_record_by(
+            request.core_id,
+            EventType::Prefetches,
+            request.is_os,
+            cnt as u64,
+        );
+        match cnt {
+            0 => Statistics::global_record(request.core_id, EventType::Pf0, request.is_os),
+            1 => Statistics::global_record(request.core_id, EventType::Pf1, request.is_os),
+            2 => Statistics::global_record(request.core_id, EventType::Pf2, request.is_os),
+            3 => Statistics::global_record(request.core_id, EventType::Pf3, request.is_os),
+            4 => Statistics::global_record(request.core_id, EventType::Pf4, request.is_os),
+            5 => Statistics::global_record(request.core_id, EventType::Pf5, request.is_os),
+            6 => Statistics::global_record(request.core_id, EventType::Pf6, request.is_os),
+            7 => Statistics::global_record(request.core_id, EventType::Pf7, request.is_os),
+            8 => Statistics::global_record(request.core_id, EventType::Pf8, request.is_os),
+            9 => Statistics::global_record(request.core_id, EventType::Pf9, request.is_os),
+            10 => Statistics::global_record(request.core_id, EventType::Pf10, request.is_os),
+            11 => Statistics::global_record(request.core_id, EventType::Pf11, request.is_os),
+            12 => Statistics::global_record(request.core_id, EventType::Pf12, request.is_os),
+            13 => Statistics::global_record(request.core_id, EventType::Pf13, request.is_os),
+            14 => Statistics::global_record(request.core_id, EventType::Pf14, request.is_os),
+            15 => Statistics::global_record(request.core_id, EventType::Pf15, request.is_os),
+            16 => Statistics::global_record(request.core_id, EventType::Pf16, request.is_os),
+            17 => Statistics::global_record(request.core_id, EventType::Pf17, request.is_os),
+            18 => Statistics::global_record(request.core_id, EventType::Pf18, request.is_os),
+            19 => Statistics::global_record(request.core_id, EventType::Pf19, request.is_os),
+            20 => Statistics::global_record(request.core_id, EventType::Pf20, request.is_os),
+            21 => Statistics::global_record(request.core_id, EventType::Pf21, request.is_os),
+            22 => Statistics::global_record(request.core_id, EventType::Pf22, request.is_os),
+            23 => Statistics::global_record(request.core_id, EventType::Pf23, request.is_os),
+            24 => Statistics::global_record(request.core_id, EventType::Pf24, request.is_os),
+            25 => Statistics::global_record(request.core_id, EventType::Pf25, request.is_os),
+            26 => Statistics::global_record(request.core_id, EventType::Pf26, request.is_os),
+            27 => Statistics::global_record(request.core_id, EventType::Pf27, request.is_os),
+            28 => Statistics::global_record(request.core_id, EventType::Pf28, request.is_os),
+            29 => Statistics::global_record(request.core_id, EventType::Pf29, request.is_os),
+            30 => Statistics::global_record(request.core_id, EventType::Pf30, request.is_os),
+            31 => Statistics::global_record(request.core_id, EventType::Pf31, request.is_os),
+            _ => {}
+        }
+    }
+
+    fn record_access(&self, request: &CacheBlockRequest, ts: u64) {
+        match self.agt.record(&request, ts) {
+            Some(entry) => self.pht.insert(&entry, request.core_id as usize),
+            None => {}
+        }
+    }
+
+    fn evict_sms(&self, core_id: u32, block_id: u64) {
+        let dummy_req = CacheBlockRequest {
+            core_id: core_id,
+            block_id: block_id,
+            access_type: CacheAccessType::PrefetchRead, // Not needed
+            is_os: false,                               // Not needed
+            pc: 0,                                      // Not needed
+        };
+        // println!("{}", block_id);
+        let mut set = self.pf_blocks[core_id as usize].lock();
+        let mut stats = self.pf_stats[core_id as usize].lock();
+        if set.contains(&block_id) {
+            Statistics::global_record(core_id, EventType::UselessPrefetches, false); // Note: is_os = false always because there's no need to distinguish now.
+            Statistics::global_decrease_by(core_id, EventType::UnknownPrefetches, false, 1);
+            set.remove(&block_id);
+            stats.1 += 1; // useless
+        }
+        drop(set);
+        drop(stats);
+
+        match self.agt.evict(&dummy_req) {
+            Some(entry) => {
+                self.pht.insert(&entry, core_id as usize);
+            }
+            None => {}
+        }
+    }
+
     fn access_memory_pblock_id(
         &self,
         r: &CacheBlockRequest,
         ts: u64,
-    ) -> CacheHierarchyAccessResult {
+    ) -> (CacheHierarchyAccessResult, (usize, usize, usize)) {
         let is_os = r.is_os();
         let core_id = r.core_id;
         let is_instruction = r.is_instruction();
@@ -64,12 +235,27 @@ impl<
             }
         }
 
+        if !is_prefetch && !is_instruction && SMS_PREFETCHING {
+            let mut set = self.pf_blocks[core_id as usize].lock();
+            let mut stats = self.pf_stats[core_id as usize].lock();
+            if set.contains(&block_id) {
+                Statistics::global_decrease_by(core_id, EventType::UnknownPrefetches, false, 1);
+                set.remove(&block_id);
+                stats.2 += 1; // useful
+            }
+            drop(set);
+            drop(stats);
+        }
+
         // first, we need to check the private cache.
         let private_hit = self.private_caches.poke_and_update(r, ts);
 
         if private_hit == PrivateCachePokeResult::Hit {
             // we don't have to anything. Just return.
-            return CacheHierarchyAccessResult::HitInSelfPrivateCache;
+            return (
+                CacheHierarchyAccessResult::HitInSelfPrivateCache,
+                self.pf_stats[r.core_id as usize].lock().clone(),
+            );
         }
 
         let evicted_slot = match private_hit {
@@ -86,6 +272,11 @@ impl<
                     let (m_guard, e_guard) = self
                         .directory
                         .fetch_two_entries(block_id, potential_evicted_id);
+
+                    if SMS_PREFETCHING && !is_instruction {
+                        self.evict_sms(core_id, potential_evicted_id);
+                    }
+
                     (m_guard, Some((potential_evicted_id, e_guard)))
                 }
                 _ => {
@@ -94,6 +285,31 @@ impl<
                 }
             }
         };
+
+        let directory_slice_id: u32 = (block_id as u32) % (CORE_COUNT as u32);
+
+        // Hoisted once for all recording sites below. EventType is Copy so this is zero-cost.
+        let (hop_event, reply_hop, mut hop_count) = if RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+            let e = if is_instruction {
+                EventType::InstructionFetchHopCount
+            } else if is_store {
+                EventType::WriteHopCount
+            } else {
+                EventType::ReadHopCount
+            };
+            let rh = calculate_hop_count(directory_slice_id, core_id) as u64;
+            (e, rh, 0u64)
+        } else {
+            (EventType::InstructionFetchHopCount, 0u64, 0u64) // dummy values; never used
+        };
+
+        if parameter::RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+            // core -> directory.
+            let request_hop = calculate_hop_count(core_id, directory_slice_id) as u64;
+            hop_count += request_hop;
+            // hop_event and second-level breakdown are hoisted/removed; recorded once at return site.
+            NocTraffic::global_record(core_id, directory_slice_id, AccessReason::Directory);
+        }
 
         let (miss_directory_guard, evicted) = miss_directory_set_guard.get_or_create(block_id);
 
@@ -123,21 +339,28 @@ impl<
                         let entry = &set.lines[*index];
                         assert_eq!(entry.block_id(), evicted_directory_entry.0);
                         let access_ts = entry.access_ts();
+                        let victim_core_id = (*replica_cache_id / 2) as u32;
+                        if SMS_PREFETCHING && !is_instruction {
+                            self.evict_sms(victim_core_id, entry.block_id());
+                        }
+
                         // require recording the timestamp of the operation.
                         set.invalidate(*index);
 
-                        Statistics::global_record(
-                            core_id,
-                            EventType::PrivateCacheInvalidation,
-                            is_os,
-                        );
-
-                        if access_ts > ts {
+                        if !is_prefetch {
                             Statistics::global_record(
-                                core_id,
-                                EventType::PrivateCacheInvalidationCausailityViolation,
+                                victim_core_id,
+                                EventType::PrivateCacheInvalidation,
                                 is_os,
                             );
+
+                            if access_ts > ts {
+                                Statistics::global_record(
+                                    victim_core_id,
+                                    EventType::PrivateCacheInvalidationCausailityViolation,
+                                    is_os,
+                                );
+                            }
                         }
 
                         CacheLineCoherenceHistory::global_record_history(
@@ -148,7 +371,15 @@ impl<
                             false,
                             evicted_directory_entry.1.sharers,
                             line!(),
-                        )
+                        );
+
+                        if RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+                            NocTraffic::global_record(
+                                core_id,
+                                victim_core_id,
+                                AccessReason::PrivateCacheInvalidateDueToDirectoryEviction,
+                            );
+                        }
                     }
                 }
 
@@ -293,16 +524,37 @@ impl<
                 if is_instruction {
                     Statistics::global_record(core_id, EventType::PrivateICacheMiss, is_os);
                 } else if is_page_walk {
-                    Statistics::global_record(core_id, EventType::PrivateCacheMissDueToPTW, is_os);
+                    Statistics::global_record(core_id, EventType::PrivateDCacheMissDueToPTW, is_os);
+                    Statistics::global_record(core_id, EventType::PrivateDCacheMiss, is_os);
+                } else if is_store {
+                    Statistics::global_record(
+                        core_id,
+                        EventType::PrivateDCacheMissDueToStore,
+                        is_os,
+                    );
+                    Statistics::global_record(core_id, EventType::PrivateDCacheMiss, is_os);
                 } else {
+                    Statistics::global_record(
+                        core_id,
+                        EventType::PrivateDCacheMissDueToLoad,
+                        is_os,
+                    );
                     Statistics::global_record(core_id, EventType::PrivateDCacheMiss, is_os);
                 }
 
                 Statistics::global_record(core_id, EventType::SharedCacheAccess, is_os);
             }
 
-            return match shared_cache_result {
-                SharedCacheLookupResult::Hit(_) => CacheHierarchyAccessResult::HitInSharedCache,
+            let path_a_result = match shared_cache_result {
+                SharedCacheLookupResult::Hit(_) => {
+                    if RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+                        // directory -> core
+                        hop_count += reply_hop;
+                        NocTraffic::global_record(core_id, directory_slice_id, AccessReason::LLC);
+                    }
+
+                    CacheHierarchyAccessResult::HitInSharedCache
+                }
                 SharedCacheLookupResult::Miss | SharedCacheLookupResult::ColdMiss => {
                     if !is_prefetch {
                         if is_page_walk {
@@ -332,6 +584,26 @@ impl<
                         }
 
                         Statistics::global_record(core_id, EventType::SharedCacheMiss, is_os);
+
+                        if RECORD_ON_CHIP_NETWORK_HOP {
+                            // This is the traffic going to DRAM.
+                            // hop_event and reply_hop are hoisted; e_mem (second-level) removed.
+                            let which_dram_controller = parameter::DRAM_POSITION
+                                [block_id as usize % parameter::DRAM_CONTROLLER_COUNT];
+
+                            let dram_hop = calculate_hop_count(
+                                directory_slice_id,
+                                which_dram_controller as u32,
+                            ) as u64
+                                * 2;
+
+                            hop_count += dram_hop + reply_hop;
+                            NocTraffic::global_record(
+                                core_id,
+                                which_dram_controller as u32,
+                                AccessReason::DRAM,
+                            );
+                        }
                     }
 
                     CacheHierarchyAccessResult::Miss
@@ -353,10 +625,16 @@ impl<
                     CacheHierarchyAccessResult::Miss
                 }
             };
-        }
 
-        if is_prefetch {
-            return CacheHierarchyAccessResult::Miss;
+            // Single recording for PATH A (sharers == 0).
+            if RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+                Statistics::global_record_by(core_id, hop_event, is_os, hop_count);
+            }
+
+            return (
+                path_a_result,
+                self.pf_stats[r.core_id as usize].lock().clone(),
+            );
         }
 
         if is_instruction {
@@ -389,6 +667,42 @@ impl<
             } else {
                 CacheHierarchyAccessResult::HitInOtherPrivateCache
             };
+
+            if RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+                // Check the LLC to see whether the replica is in LLC.
+                // hop_event and reply_hop are hoisted; second-level breakdown removed.
+                let request_to_llc = SharedCacheAccessRequest {
+                    source: SharedCacheAccessSource::Core(core_id),
+                    block_id,
+                    access_type: CacheAccessType::DataRead, // we just want to check whether the block is in the shared cache. So it is not a store.
+                    is_os,
+                };
+
+                if self.shared_cache.peek(&request_to_llc) {
+                    // Hitting the LLC: reply is directly from LLC to core.
+                    hop_count += reply_hop;
+                    NocTraffic::global_record(core_id, directory_slice_id, AccessReason::LLC);
+                } else {
+                    // Find the closest sharer to the directory, get it back, then reply to the requester.
+                    let mut min_hop = usize::MAX;
+                    let mut which_core = u32::MAX;
+                    for idx in miss_directory_guard.sharers.iter_ones() {
+                        let sharer_hop =
+                            calculate_hop_count(directory_slice_id, idx as u32 / 2 as u32) * 2;
+                        if sharer_hop < min_hop {
+                            min_hop = sharer_hop;
+                            which_core = idx as u32 / 2;
+                        }
+                    }
+
+                    hop_count += min_hop as u64 + reply_hop;
+                    NocTraffic::global_record(
+                        core_id,
+                        which_core,
+                        AccessReason::PrivateCacheDemandBlock,
+                    );
+                }
+            }
 
             // add myself to the sharer list.
             miss_directory_guard.update_lru_ts(ts);
@@ -456,6 +770,7 @@ impl<
                 let mut incoming_sharer = miss_directory_guard.sharers;
                 let mut set_for_refill_lock = None;
                 let mut causality_violation = false;
+                let mut maximum_hop_count = 0;
 
                 for (replica_cache_id, set, index) in acquired_sets.iter_mut() {
                     if let Some(index) = index {
@@ -464,6 +779,12 @@ impl<
                         let access_ts = entry.access_ts();
                         // invalid the directory entry.
                         incoming_sharer.set(*replica_cache_id, false);
+
+                        let victim_core_id = (*replica_cache_id / 2) as u32;
+                        if SMS_PREFETCHING && !is_instruction {
+                            self.evict_sms(victim_core_id, entry.block_id());
+                        }
+
                         // invalid the private cache entry.
                         set.invalidate(*index);
 
@@ -474,6 +795,23 @@ impl<
                             EventType::PrivateCacheInvalidation,
                             is_os,
                         );
+
+                        if parameter::RECORD_ON_CHIP_NETWORK_HOP
+                            && victim_core_id != core_id
+                            && !is_prefetch
+                        {
+                            let hop_count =
+                                calculate_hop_count(victim_core_id, directory_slice_id as u32) * 2; // round trip
+                            if hop_count > maximum_hop_count {
+                                maximum_hop_count = hop_count;
+                            }
+
+                            NocTraffic::global_record(
+                                core_id,
+                                victim_core_id,
+                                AccessReason::PrivateCacheInvalidateDueToGetX,
+                            );
+                        }
 
                         if access_ts > ts {
                             Statistics::global_record(
@@ -554,6 +892,10 @@ impl<
 
                 drop(acquired_sets);
 
+                if RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+                    hop_count += maximum_hop_count as u64 + reply_hop;
+                }
+
                 evicted
             } else {
                 // You need to find currently whether there are cores that have modified permission.
@@ -561,6 +903,9 @@ impl<
                 let mut modified_replica = false;
                 let mut set_for_refill_lock = None;
                 let mut causality_violation = false;
+                let mut writable_hop_count = 0;
+                let mut minimum_nonwritable_hop_count = u64::MAX;
+                let mut minimum_nonwritable_hop_count_core = u32::MAX;
 
                 for (replica_cache_id, set, index) in acquired_sets.iter_mut() {
                     if let Some(index) = index {
@@ -581,12 +926,42 @@ impl<
                             set.request_sharer(*index, ts);
                             find_writable_replica = true;
 
+                            if parameter::RECORD_ON_CHIP_NETWORK_HOP {
+                                writable_hop_count = calculate_hop_count(
+                                    *replica_cache_id as u32 / 2 as u32,
+                                    directory_slice_id,
+                                ) as u64
+                                    * 2;
+
+                                if !is_prefetch {
+                                    NocTraffic::global_record(
+                                        core_id,
+                                        *replica_cache_id as u32 / 2 as u32,
+                                        AccessReason::PrivateCacheDowngrade,
+                                    );
+                                }
+                            }
+
                             if access_ts > ts {
                                 Statistics::global_record(
                                     core_id,
                                     EventType::PrivateCacheDowngradeCausalityViolation,
                                     is_os,
                                 );
+                            }
+                        } else {
+                            if parameter::RECORD_ON_CHIP_NETWORK_HOP {
+                                let current_hop = calculate_hop_count(
+                                    *replica_cache_id as u32 / 2 as u32,
+                                    directory_slice_id,
+                                ) as u64
+                                    * 2;
+
+                                if current_hop < minimum_nonwritable_hop_count {
+                                    minimum_nonwritable_hop_count = current_hop;
+                                    minimum_nonwritable_hop_count_core =
+                                        *replica_cache_id as u32 / 2 as u32;
+                                }
                             }
                         }
                     }
@@ -649,6 +1024,45 @@ impl<
                     line!(),
                 );
 
+                if parameter::RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+                    let coherence_hop = if find_writable_replica {
+                        writable_hop_count
+                    } else {
+                        // Check LLC.
+                        let request_to_llc = SharedCacheAccessRequest {
+                            source: SharedCacheAccessSource::Core(core_id),
+                            block_id,
+                            access_type: CacheAccessType::DataRead, // we just want to check whether the block is in the shared cache. So it is not a store.
+                            is_os,
+                        };
+
+                        if self.shared_cache.peek(&request_to_llc) {
+                            0
+                        } else {
+                            minimum_nonwritable_hop_count
+                        }
+                    };
+
+                    hop_count += reply_hop + coherence_hop;
+
+                    if !find_writable_replica {
+                        if coherence_hop == 0 {
+                            NocTraffic::global_record(
+                                core_id,
+                                directory_slice_id,
+                                AccessReason::LLC,
+                            );
+                        } else {
+                            assert!(minimum_nonwritable_hop_count_core != u32::MAX);
+                            NocTraffic::global_record(
+                                core_id,
+                                minimum_nonwritable_hop_count_core,
+                                AccessReason::PrivateCacheDemandBlock,
+                            );
+                        }
+                    }
+                }
+
                 drop(acquired_sets);
 
                 evicted
@@ -672,25 +1086,37 @@ impl<
             );
         }
 
-        Statistics::global_record(core_id, EventType::PrivateCacheMiss, is_os);
+        if !is_prefetch {
+            Statistics::global_record(core_id, EventType::PrivateCacheMiss, is_os);
 
-        if is_instruction {
-            Statistics::global_record(core_id, EventType::PrivateICacheMiss, is_os);
-        } else if is_page_walk {
-            Statistics::global_record(core_id, EventType::PrivateCacheMissDueToPTW, is_os);
-        } else {
-            Statistics::global_record(core_id, EventType::PrivateDCacheMiss, is_os);
+            if is_instruction {
+                Statistics::global_record(core_id, EventType::PrivateICacheMiss, is_os);
+            } else if is_page_walk {
+                Statistics::global_record(core_id, EventType::PrivateDCacheMissDueToPTW, is_os);
+                Statistics::global_record(core_id, EventType::PrivateDCacheMiss, is_os);
+            } else if is_store {
+                Statistics::global_record(core_id, EventType::PrivateDCacheMissDueToStore, is_os);
+                Statistics::global_record(core_id, EventType::PrivateDCacheMiss, is_os);
+            } else {
+                Statistics::global_record(core_id, EventType::PrivateDCacheMissDueToLoad, is_os);
+                Statistics::global_record(core_id, EventType::PrivateDCacheMiss, is_os);
+            }
+
+            if matches!(res, CacheHierarchyAccessResult::HitInOtherPrivateCache) && is_store {
+                Statistics::global_record(
+                    core_id,
+                    EventType::PrivateCacheMissTriggerInvalidation,
+                    is_os,
+                );
+            }
         }
 
-        if matches!(res, CacheHierarchyAccessResult::HitInOtherPrivateCache) && is_store {
-            Statistics::global_record(
-                core_id,
-                EventType::PrivateCacheMissTriggerInvalidation,
-                is_os,
-            );
+        // Single recording for PATH B (has sharers).
+        if RECORD_ON_CHIP_NETWORK_HOP && !is_prefetch {
+            Statistics::global_record_by(core_id, hop_event, is_os, hop_count);
         }
 
-        res
+        (res, self.pf_stats[r.core_id as usize].lock().clone())
     }
 
     fn translate(&self, r: &MemoryAccessRequest, ts: u64) -> MMUTranslationResult {
@@ -722,6 +1148,8 @@ impl<
         self.shared_cache.serialize(name, numa_node_id);
         println!("Serializing MMUs.");
         self.serialize_mmus(name, numa_node_id);
+        println!("Serialize PHTs");
+        self.pht.serialize(name, numa_node_id);
     }
 
     fn deserialize(&mut self, name: &str, numa_node_id: usize) {
@@ -733,6 +1161,59 @@ impl<
         self.shared_cache.deserialize(name, numa_node_id);
         println!("Deserializing MMUs.");
         self.deserialize_mmus(name, numa_node_id);
+        println!("Deserialize PHTs");
+        self.pht.deserialize(name, numa_node_id);
+    }
+
+    fn serialize_par(&self, name: &str, numa_node_id: usize) {
+        use crate::CHECKPOINT_POOL;
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
+
+        CHECKPOINT_POOL.get().unwrap().install(|| {
+            (0..CHECKPOINT_POOL_SIZE).into_par_iter().for_each(|worker_id| {
+                self.private_caches.serialize_worker(worker_id, name, numa_node_id);
+                self.serialize_mmus_worker(worker_id, name, numa_node_id);
+                self.pht.serialize_worker(worker_id, name, numa_node_id);
+                self.directory.serialize_shard(worker_id, name, numa_node_id);
+                self.shared_cache.serialize_shard(worker_id, name, numa_node_id);
+            });
+        });
+
+        println!("Parallel checkpoint serialization complete.");
+    }
+
+    fn deserialize_par(&mut self, name: &str, numa_node_id: usize) {
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
+
+        let mut private_caches_loaded = true;
+        let mut mmus_loaded = true;
+        let mut pht_loaded = true;
+        let mut directory_loaded = true;
+        let mut shared_cache_loaded = true;
+
+        for worker_id in 0..CHECKPOINT_POOL_SIZE {
+            private_caches_loaded &= self.private_caches.deserialize_worker(worker_id, name, numa_node_id);
+            mmus_loaded &= self.deserialize_mmus_worker(worker_id, name, numa_node_id);
+            pht_loaded &= self.pht.deserialize_worker(worker_id, name, numa_node_id);
+            directory_loaded &= self.directory.deserialize_shard(worker_id, name, numa_node_id);
+            shared_cache_loaded &= self.shared_cache.deserialize_shard(worker_id, name, numa_node_id);
+        }
+
+        if private_caches_loaded {
+            println!("Loaded private caches from checkpoint");
+        }
+        if mmus_loaded {
+            println!("Loaded MMUs from checkpoint");
+        }
+        if pht_loaded {
+            println!("Loaded PHT from checkpoint");
+        }
+        if directory_loaded {
+            println!("Loaded directory from checkpoint");
+        }
+        if shared_cache_loaded {
+            println!("Loaded shared cache from checkpoint");
+        }
     }
 
     fn access_from_device_with_pa(
