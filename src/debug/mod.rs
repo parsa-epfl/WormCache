@@ -31,6 +31,7 @@
 
 pub mod cache_line_history;
 pub mod noc_traffic;
+mod kernel_progress;
 pub mod statistics;
 pub mod timing;
 

@@ -33,12 +33,29 @@ use strum::{EnumCount, IntoEnumIterator};
 use strum_macros::{Display, EnumCount, EnumIter};
 
 use std::sync::LazyLock;
-use std::{cell::UnsafeCell, io::Write};
+use std::{
+    cell::{Cell, UnsafeCell},
+    io::Write,
+};
 use std::{ffi, thread};
 
 use crate::parameter::{CORE_COUNT, ENABLE_STATISTICS};
 use crate::qemu_api::{self, qemu_plugin_exposed_statistics, qemu_plugin_get_exposed_statistics};
 use crate::util::get_monotonic_ts;
+
+use super::kernel_progress::KernelProgress;
+
+thread_local! {
+    static KERNEL_PROGRESS: Cell<KernelProgress> = const { Cell::new(KernelProgress::new()) };
+}
+
+fn reset_kernel_progress() {
+    KERNEL_PROGRESS.with(|state| {
+        let mut progress = state.get();
+        progress.reset();
+        state.set(progress);
+    });
+}
 
 /// Global array of pointers to QEMU exposed statistics (one per core)
 /// These are populated during plugin initialization and allow direct
@@ -215,6 +232,8 @@ pub enum EventType {
     // Instruction-equivalents charged to the time model for kernel WFE/YIELD when BYPASSING_OS_SIMULATION
     // (see KERNEL_SPIN_HINT_INSN_WEIGHT). Recorded here for visibility only.
     KernelSpinChargedInstruction,
+    // Fallback instruction-equivalents for kernel retry loops without WFE/YIELD.
+    KernelProgressChargedInstruction,
 }
 
 impl EventType {
@@ -522,6 +541,9 @@ unsafe extern "C" fn user_vcpu_insn_exec(
     vcpu_idx: u32,
     size: *mut ffi::c_void, // the size of the basic block
 ) {
+    if crate::parameter::BYPASSING_OS_SIMULATION {
+        reset_kernel_progress();
+    }
     let size = size as usize;
     Statistics::global_record_by(vcpu_idx, EventType::Instruction, false, size as u64);
     record_qemu_stat(vcpu_idx, EventType::InstructionUser, size as u32);
@@ -532,6 +554,25 @@ unsafe extern "C" fn kernel_vcpu_insn_exec(
     size: *mut ffi::c_void, // the size of the basic block
 ) {
     if crate::parameter::BYPASSING_OS_SIMULATION {
+        let charges = KERNEL_PROGRESS.with(|state| {
+            let mut progress = state.get();
+            let charges = progress.record(
+                size as u32,
+                crate::parameter::KERNEL_PROGRESS_INSN_INTERVAL,
+            );
+            state.set(progress);
+            charges
+        });
+        if charges != 0 {
+            let weight = charges * crate::parameter::KERNEL_SPIN_HINT_INSN_WEIGHT;
+            record_qemu_stat(vcpu_idx, EventType::Instruction, weight);
+            GLOBAL_STATISTICS.record_by(
+                vcpu_idx,
+                EventType::KernelProgressChargedInstruction,
+                true,
+                u64::from(weight),
+            );
+        }
         return;
     }
     let size = size as usize;
@@ -560,9 +601,11 @@ const INSN_YIELD: u32 = 0xd503203f;
 
 // Only registered for kernel WFE/YIELD when BYPASSING_OS_SIMULATION. Kernel instructions then add no time, so a
 // kernel spin waiting for another core never reaches the quantum barrier (livelock). Charging the hint as
-// KERNEL_SPIN_HINT_INSN_WEIGHT instructions guarantees progress. It goes to QEMU's time model only, not to the
+// KERNEL_SPIN_HINT_INSN_WEIGHT instructions advances hint-based loops. The fallback in kernel_vcpu_insn_exec
+// also covers retry loops without hints. These charges go to QEMU's time model only, not to the
 // `Instruction` statistics.
 unsafe extern "C" fn kernel_spin_hint_exec(vcpu_idx: u32, _: *mut ffi::c_void) {
+    reset_kernel_progress();
     use crate::parameter::KERNEL_SPIN_HINT_INSN_WEIGHT;
     record_qemu_stat(vcpu_idx, EventType::Instruction, KERNEL_SPIN_HINT_INSN_WEIGHT);
     GLOBAL_STATISTICS.record_by(
