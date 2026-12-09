@@ -39,7 +39,6 @@ use spin::mutex::SpinMutex;
 
 static PURE_FILL_CHECKPOINT_CREATED: AtomicBool = AtomicBool::new(false);
 static SNAPSHOT_INFO: SpinMutex<Option<(String, u64)>> = SpinMutex::new(None);
-static mut RAW_CKPT_FMT: bool = false;
 
 unsafe extern "C" fn event_loop_callback() {
     unsafe {
@@ -56,15 +55,6 @@ unsafe extern "C" fn event_loop_callback() {
 
         let _ = snapshot_info_guard.take().unwrap();
 
-        // println!("Snapshot request: {}", &snapshot_info.0);
-
-        // let c_snapshot_name = std::ffi::CString::new(snapshot_info.0.clone()).unwrap();
-
-        // qemu_api::qemu_plugin_savevm(
-        //     c_snapshot_name.as_ptr(),
-        //     qemu_api::qemu_plugin_snapshot_format_t_QEMU_PLUGIN_SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE,
-        // );
-        //
         qemu_api::qemu_plugin_notify_fully_warmed();
 
         PURE_FILL_CHECKPOINT_CREATED.store(true, Ordering::SeqCst);
@@ -109,10 +99,8 @@ unsafe extern "C" fn quantum_checking_callback(_: u64) -> bool {
     return false;
 }
 
-pub unsafe fn init(name: &str, warm_ratio: f64, raw_ckpt_fmt: bool) {
+pub unsafe fn init(name: &str, warm_ratio: f64) {
     unsafe {
-        RAW_CKPT_FMT = raw_ckpt_fmt;
-
         assert!(qemu_api::qemu_plugin_register_event_loop_poll_cb(Some(
             event_loop_callback
         )));

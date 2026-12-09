@@ -1,6 +1,6 @@
-# MULTI_NODE.md — WormCacheQFlex/
+# MULTI_NODE.md — WormCache/
 
-This file documents what WormCacheQFlex contributes to QFlex multi-node and how it relies on the other submodules. The cross-cutting overview is in [../MULTI_NODE.md](../MULTI_NODE.md). Read that first if you haven't.
+This file documents what WormCache contributes to QFlex multi-node and how it relies on the other submodules. The cross-cutting overview is in [../MULTI_NODE.md](../MULTI_NODE.md). Read that first if you haven't.
 
 For this submodule's general context (Rust QEMU plugin, build, modes, checkpoint format) see [CLAUDE.md](CLAUDE.md).
 
@@ -8,7 +8,7 @@ For this submodule's general context (Rust QEMU plugin, build, modes, checkpoint
 
 **Almost nothing.** WormCache is multi-node-naive — and that's by design.
 
-The one multi-node-relevant moment in the entire plugin is this: when WormCache decides a sampling-unit boundary has been hit, its `savevm_cb` fires and **signals "snapshot now"** to QEMU. From that point on, **WormCache yields scheduling control to PDES**. PDES (running in parallel-qemu's `net/pdes-checkpoint.c`) decides at which **quantum-aligned virtual time** the snapshot actually lands, drains in-flight messages with neighbours (`DRAIN_START` / `DRAIN_END`), and only then does the per-node checkpoint actually happen.
+The one multi-node-relevant moment in the entire plugin is this: when WormCache decides a sampling-unit boundary has been hit, its `savevm_cb` fires and **signals "snapshot now"** to QEMU. From that point on, **WormCache yields scheduling control to PDES**. PDES (`qemu-pdes/net/pdes-checkpoint.c`, compiled into fw-qemu) decides at which **quantum-aligned virtual time** the snapshot actually lands, drains in-flight messages with neighbours (`DRAIN_START` / `DRAIN_END`), and only then does the per-node checkpoint actually happen.
 
 Said differently: WormCache picks the *moment to ask*; PDES picks the *moment it lands*. WormCache doesn't know about neighbours, virtual time, quanta, or sync — and shouldn't.
 
@@ -21,18 +21,18 @@ Said differently: WormCache picks the *moment to ask*; PDES picks the *moment it
 
 ## How this submodule uses the other submodules
 
-- **[../parallel-qemu/](../parallel-qemu/)** — loads WormCache as `-plugin lib/libworm_cache.so,…` during functional warming. The crucial multi-node interaction: WormCache's `savevm_cb` is the trigger for parallel-qemu's distributed-snapshot drain machinery in `net/pdes-checkpoint.c`. Without WormCache firing this hook, multi-node FW checkpoints would not be coherent.
+- **[../fw-qemu/](../fw-qemu/)** — loads WormCache as `-plugin lib/libworm_cache.so,…` during functional warming. The crucial multi-node interaction: WormCache's `savevm_cb` is the trigger for the distributed-snapshot drain machinery in `../qemu-pdes/net/pdes-checkpoint.c`. Without WormCache firing this hook, multi-node FW checkpoints would not be coherent.
 
-- **[../qemu/](../qemu/)** — does not load WormCache. The timing fork only consumes the FW checkpoints WormCache produced (loaded via `snapvm-external` from [../qemu/middleware/](../qemu/middleware/)).
+- **[../timing-qemu/](../timing-qemu/)** — does not load WormCache. The timing fork only consumes the FW checkpoints WormCache produced (loaded via `snapvm-external` from [../timing-qemu/middleware/](../timing-qemu/middleware/)).
 
 - **[../flexus/](../flexus/)** — consumes WormCache's per-sampling-unit checkpoints at the start of each timing-phase sampling unit (cache, TLB, BP state). No direct linkage; the parent's `checkpoint_conversion` binary folds WormCache JSON into `flexus_configuration.json`.
 
-- **[../qemu/middleware/](../qemu/middleware/)** — not used directly. But its `snapvm-external` is the ingest path into the timing phase for the checkpoints WormCache produced.
+- **[../timing-qemu/middleware/](../timing-qemu/middleware/)** — not used directly. But its `snapvm-external` is the ingest path into the timing phase for the checkpoints WormCache produced.
 
 ## See also
 
 - [../MULTI_NODE.md](../MULTI_NODE.md) — the comprehensive cross-cutting overview.
-- [../parallel-qemu/MULTI_NODE.md](../parallel-qemu/MULTI_NODE.md) — the QEMU that loads this plugin and that implements the distributed-snapshot drain triggered by `savevm_cb`.
-- [../qemu/MULTI_NODE.md](../qemu/MULTI_NODE.md) — the timing QEMU that loads the resulting checkpoints (does NOT load this plugin).
-- [../qemu/middleware/MULTI_NODE.md](../qemu/middleware/MULTI_NODE.md) — `snapvm-external` ingest for the checkpoints this plugin produces.
+- [../fw-qemu/MULTI_NODE.md](../fw-qemu/MULTI_NODE.md) — the QEMU that loads this plugin and runs the distributed-snapshot drain triggered by `savevm_cb` ([../qemu-pdes/](../qemu-pdes/)).
+- [../timing-qemu/MULTI_NODE.md](../timing-qemu/MULTI_NODE.md) — the timing QEMU that loads the resulting checkpoints (does NOT load this plugin).
+- [../timing-qemu/middleware/MULTI_NODE.md](../timing-qemu/middleware/MULTI_NODE.md) — `snapvm-external` ingest for the checkpoints this plugin produces.
 - [../flexus/MULTI_NODE.md](../flexus/MULTI_NODE.md) — consumes the checkpoints this plugin produces.

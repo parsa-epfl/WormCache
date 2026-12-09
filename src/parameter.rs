@@ -57,6 +57,11 @@ pub const REAL_CORE_COUNT: usize = CORE_COUNT;
 
 static_assertions::const_assert!(REAL_CORE_COUNT <= CORE_COUNT);
 
+pub const MEASURE_HALF_OF_CORES: bool = false;
+
+// An assertion checker to make sure the CORE_COUNT is even if we use the CACHE_HIERARCHY_FOR_HALF_OF_CORES.
+static_assertions::const_assert!(!MEASURE_HALF_OF_CORES || CORE_COUNT % 2 == 0);
+
 pub const SIMULATED_CORE_COUNT: usize = if MEASURE_HALF_OF_CORES {
     CORE_COUNT / 2
 } else {
