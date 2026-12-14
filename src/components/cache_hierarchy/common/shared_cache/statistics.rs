@@ -29,6 +29,7 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::super::CacheAccessType;
@@ -44,7 +45,9 @@ pub trait SharedCacheSetStatistics: Default + Debug + Clone + Serialize {
     fn record(&mut self, access_type: CacheAccessType, is_os: bool, is_hit: bool);
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(
+    Debug, Serialize, Deserialize, Clone, Default, Archive, RkyvDeserialize, RkyvSerialize,
+)]
 pub struct ZeroSharedCacheSetStatistics {}
 
 impl SharedCacheSetStatistics for ZeroSharedCacheSetStatistics {
@@ -142,7 +145,7 @@ impl SharedCacheSetStatistics for SharedCacheSetMissStatistics {
                     self.ptw_miss_count += 1;
                 }
 
-                _ => panic!("Error: unsupported access type."),
+                _ => {}
             }
 
             if is_os {
@@ -160,7 +163,7 @@ impl SharedCacheSetStatistics for SharedCacheSetMissStatistics {
                     CacheAccessType::PageWalkRead => {
                         self.ptw_miss_count_k += 1;
                     }
-                    _ => panic!("Error: unsupported access type."),
+                    _ => {}
                 }
             } else {
                 self.miss_count_u += 1;
@@ -177,7 +180,7 @@ impl SharedCacheSetStatistics for SharedCacheSetMissStatistics {
                     CacheAccessType::PageWalkRead => {
                         self.ptw_miss_count_u += 1;
                     }
-                    _ => panic!("Error: unsupported access type."),
+                    _ => {}
                 }
             }
         }

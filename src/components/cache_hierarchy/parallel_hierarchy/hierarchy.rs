@@ -31,17 +31,21 @@
 
 use zstd::{Decoder, Encoder};
 
-use crate::components::cache_hierarchy::common::SharedCacheAccessSource;
+use crate::components::cache_hierarchy::common::{PrivateCache, SharedCacheAccessSource};
 use crate::components::cache_hierarchy::mmu::AbstractMMU;
-use crate::parameter;
+use crate::parameter::{self};
 
 use crate::debug::statistics::{EventType, Statistics};
 
 use crate::debug::cache_line_history::{CacheLineCoherenceHistory, CacheOperationType};
 
-use super::super::common::{Directory, DirectorySet, PrivateCache, SharedCache};
+use super::super::common::agt::ParallelAGT;
+use super::super::common::pht::ParallelPHT;
+use super::super::common::{Directory, DirectorySet, SharedCache};
 
+use spin::mutex::SpinMutex;
 use std::cell::UnsafeCell;
+use std::collections::HashSet;
 use std::ops::DerefMut;
 
 #[cfg(test)]
@@ -67,13 +71,70 @@ pub struct ParallelMemoryHierarchy<
     const FILL_SCACHE_ON_PCACHE_DIRTY_EVICTION: bool,
     const FILL_SCACHE_ON_PCACHE_REPLICA_CREATION: bool,
     const CORE_COUNT: usize,
+    const N_ACC: usize,
+    const N_FILTER: usize,
+    const PHT_SETS: usize,
+    const PHT_WAYS: usize,
+    const N_BLK: usize,
+    const ROT: bool,
+    const SEP_RDWR: bool,
+    const SAT_CNT: bool,
+    const PERFECT_PHT: bool,
 > {
     mmus: [UnsafeCell<MMU>; CORE_COUNT],
 
     private_caches: PCache,
     directory: Dir,
 
+    agt: ParallelAGT<CORE_COUNT, N_ACC, N_FILTER, N_BLK>,
+    pht: ParallelPHT<CORE_COUNT, PHT_SETS, PHT_WAYS, N_BLK, ROT, SEP_RDWR, SAT_CNT, PERFECT_PHT>,
+    pf_blocks: [SpinMutex<HashSet<u64>>; CORE_COUNT],
+    pf_stats: [SpinMutex<(usize, usize, usize)>; CORE_COUNT], // (total, useless, useful)
+
     shared_cache: SCache,
+}
+
+unsafe impl<
+    MMU: AbstractMMU,
+    PCache: PrivateCache + Sync,
+    SCache: SharedCache + Sync,
+    Dir: Directory + Sync,
+    const FILL_SCACHE_ON_FILLING_PCACHE: bool,
+    const FILL_SCACHE_ON_PCACHE_CLEAN_EVICTION: bool,
+    const FILL_SCACHE_ON_PCACHE_DIRTY_EVICTION: bool,
+    const FILL_SCACHE_ON_PCACHE_REPLICA_CREATION: bool,
+    const CORE_COUNT: usize,
+    const N_ACC: usize,
+    const N_FILTER: usize,
+    const PHT_SETS: usize,
+    const PHT_WAYS: usize,
+    const N_BLK: usize,
+    const ROT: bool,
+    const SEP_RDWR: bool,
+    const SAT_CNT: bool,
+    const PERFECT_PHT: bool,
+> Sync
+    for ParallelMemoryHierarchy<
+        MMU,
+        PCache,
+        SCache,
+        Dir,
+        FILL_SCACHE_ON_FILLING_PCACHE,
+        FILL_SCACHE_ON_PCACHE_CLEAN_EVICTION,
+        FILL_SCACHE_ON_PCACHE_DIRTY_EVICTION,
+        FILL_SCACHE_ON_PCACHE_REPLICA_CREATION,
+        CORE_COUNT,
+        N_ACC,
+        N_FILTER,
+        PHT_SETS,
+        PHT_WAYS,
+        N_BLK,
+        ROT,
+        SEP_RDWR,
+        SAT_CNT,
+        PERFECT_PHT,
+    >
+{
 }
 
 impl<
@@ -86,6 +147,15 @@ impl<
     const FILL_SCACHE_ON_PCACHE_WRITEBACK: bool,
     const FILL_SCACHE_ON_PCACHE_REPLICA_CREATION: bool,
     const CORE_COUNT: usize,
+    const N_ACC: usize,
+    const N_FILTER: usize,
+    const PHT_SETS: usize,
+    const PHT_WAYS: usize,
+    const N_BLK: usize,
+    const ROT: bool,
+    const SEP_RDWR: bool,
+    const SAT_CNT: bool,
+    const PERFECT_PHT: bool,
 >
     ParallelMemoryHierarchy<
         MMU,
@@ -97,6 +167,15 @@ impl<
         FILL_SCACHE_ON_PCACHE_WRITEBACK,
         FILL_SCACHE_ON_PCACHE_REPLICA_CREATION,
         CORE_COUNT,
+        N_ACC,
+        N_FILTER,
+        PHT_SETS,
+        PHT_WAYS,
+        N_BLK,
+        ROT,
+        SEP_RDWR,
+        SAT_CNT,
+        PERFECT_PHT,
     >
 {
     pub fn new() -> Self {
@@ -105,6 +184,19 @@ impl<
             private_caches: PCache::new(),
             directory: Directory::new(),
             shared_cache: SCache::new(),
+            agt: ParallelAGT::<CORE_COUNT, N_ACC, N_FILTER, N_BLK>::new(),
+            pht: ParallelPHT::<
+                CORE_COUNT,
+                PHT_SETS,
+                PHT_WAYS,
+                N_BLK,
+                ROT,
+                SEP_RDWR,
+                SAT_CNT,
+                PERFECT_PHT,
+            >::new(),
+            pf_blocks: std::array::from_fn(|_| SpinMutex::new(HashSet::new())),
+            pf_stats: std::array::from_fn(|_| SpinMutex::new((0, 0, 0))), // (total, useless, useful)
         }
     }
 
@@ -234,42 +326,145 @@ impl<
     }
 
     fn serialize_mmus(&self, name: &str, numa_node_id: usize) {
-        let file =
-            std::fs::File::create(format!("{}/mmus-{}.json.zstd", name, numa_node_id)).unwrap();
-        let mut file = Encoder::new(file, 0).unwrap();
+        use crate::checkpoint::helpers::MMUsHelper;
+        use crate::parameter::USE_RKYV_SERIALIZATION;
 
-        let multiple_mmus = self
-            .mmus
-            .iter()
-            .map(|x| unsafe { (*x.get()).serialize() })
-            .collect::<Vec<_>>();
+        let mmus_helper = MMUsHelper {
+            mmus: self
+                .mmus
+                .iter()
+                .map(|x| unsafe { (*x.get()).serialize() })
+                .collect(),
+        };
 
-        serde_json::to_writer(&mut file, &serde_json::Value::Array(multiple_mmus)).unwrap();
+        if USE_RKYV_SERIALIZATION {
+            let file =
+                std::fs::File::create(format!("{}/mmus-{}.rkyv.zstd", name, numa_node_id)).unwrap();
+            let mut encoder = Encoder::new(file, 0).unwrap();
 
-        file.finish().unwrap();
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&mmus_helper).unwrap();
+            std::io::Write::write_all(&mut encoder, &bytes).unwrap();
+            encoder.finish().unwrap();
+        } else {
+            let file =
+                std::fs::File::create(format!("{}/mmus-{}.json.zstd", name, numa_node_id)).unwrap();
+            let mut encoder = Encoder::new(file, 0).unwrap();
+
+            serde_json::to_writer(&mut encoder, &mmus_helper).unwrap();
+            encoder.finish().unwrap();
+        }
     }
 
     fn deserialize_mmus(&self, name: &str, numa_node_id: usize) {
-        let file = std::fs::File::open(format!("{}/mmus-{}.json.zstd", name, numa_node_id));
+        // Try rkyv format first, fall back to JSON for backward compatibility
+        let rkyv_path = format!("{}/mmus-{}.rkyv.zstd", name, numa_node_id);
+        let json_path = format!("{}/mmus-{}.json.zstd", name, numa_node_id);
 
-        if file.is_err() {
-            println!("Cannot load the MMU state. Error: {:?}", file.err());
-            return;
-        }
+        if let Ok(file) = std::fs::File::open(&rkyv_path) {
+            // Load rkyv format
+            let mut decoder = Decoder::new(file).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut bytes).unwrap();
 
-        let file = file.unwrap();
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper = rkyv::from_bytes::<
+                crate::checkpoint::helpers::MMUsHelper,
+                rkyv::rancor::Error,
+            >(&bytes)
+            .unwrap();
 
-        let mut file = Decoder::new(file).unwrap();
-
-        let multiple_mmus: serde_json::Value = serde_json::from_reader(&mut file).unwrap();
-
-        match multiple_mmus {
-            serde_json::Value::Array(mmus) => {
-                for (i, mmu) in mmus.into_iter().enumerate() {
-                    unsafe { (*self.mmus[i].get()).deserialize(mmu) };
-                }
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[i].get()).deserialize(mmu_helper) };
             }
-            _ => panic!("Invalid format."),
+        } else if let Ok(file) = std::fs::File::open(&json_path) {
+            // Fall back to JSON format for backward compatibility
+            let decoder = Decoder::new(file).unwrap();
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper =
+                serde_json::from_reader(decoder).unwrap();
+
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[i].get()).deserialize(mmu_helper) };
+            }
+        } else {
+        }
+    }
+
+    fn serialize_mmus_worker(&self, worker_id: usize, name: &str, numa_node_id: usize) {
+        use crate::checkpoint::helpers::MMUsHelper;
+        use crate::parameter::{CHECKPOINT_POOL_SIZE, USE_RKYV_SERIALIZATION};
+
+        let cores_per_worker = CORE_COUNT / CHECKPOINT_POOL_SIZE;
+        let begin = worker_id * cores_per_worker;
+        let end = begin + cores_per_worker;
+
+        let mmus_helper = MMUsHelper {
+            mmus: self.mmus[begin..end]
+                .iter()
+                .map(|x| unsafe { (*x.get()).serialize() })
+                .collect(),
         };
+
+        if USE_RKYV_SERIALIZATION {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&mmus_helper).unwrap();
+            crate::util::write_compressed(
+                &format!(
+                    "{}/mmus-{}-worker-{}.rkyv.zstd",
+                    name, numa_node_id, worker_id
+                ),
+                &bytes,
+            );
+        } else {
+            let bytes = serde_json::to_vec(&mmus_helper).unwrap();
+            crate::util::write_compressed(
+                &format!(
+                    "{}/mmus-{}-worker-{}.json.zstd",
+                    name, numa_node_id, worker_id
+                ),
+                &bytes,
+            );
+        }
+    }
+
+    fn deserialize_mmus_worker(&self, worker_id: usize, name: &str, numa_node_id: usize) -> bool {
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
+
+        let cores_per_worker = CORE_COUNT / CHECKPOINT_POOL_SIZE;
+        let begin = worker_id * cores_per_worker;
+        let _end = begin + cores_per_worker;
+
+        let rkyv_path = format!(
+            "{}/mmus-{}-worker-{}.rkyv.zstd",
+            name, numa_node_id, worker_id
+        );
+        let json_path = format!(
+            "{}/mmus-{}-worker-{}.json.zstd",
+            name, numa_node_id, worker_id
+        );
+
+        if let Ok(file) = std::fs::File::open(&rkyv_path) {
+            let mut decoder = Decoder::new(file).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut bytes).unwrap();
+
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper = rkyv::from_bytes::<
+                crate::checkpoint::helpers::MMUsHelper,
+                rkyv::rancor::Error,
+            >(&bytes)
+            .unwrap();
+
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[begin + i].get()).deserialize(mmu_helper) };
+            }
+        } else if let Ok(file) = std::fs::File::open(&json_path) {
+            let decoder = Decoder::new(file).unwrap();
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper =
+                serde_json::from_reader(decoder).unwrap();
+
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[begin + i].get()).deserialize(mmu_helper) };
+            }
+        } else {
+            return false;
+        }
+        true
     }
 }

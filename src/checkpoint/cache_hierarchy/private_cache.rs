@@ -1,13 +1,44 @@
+// BSD 3-Clause License
+//
+// Copyright (c) 2024, Parallel Systems Architecture Laboratory (PARSA), EPFL.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the PARSA, EPFL
+//    nor the names of its contributors may be used to endorse or promote
+//    products derived from this software without specific prior written
+//    permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::{
-    checkpoint::{FlexusDirectoryType, FlexusParameter},
-    components::cache_hierarchy::common::{
-        HarvardPerCorePrivateCacheSerdeHelper, PrivateCacheLine, PrivateCacheSet,
-        UnifiedPerCorePrivateCacheSerdeHelper,
+    checkpoint::{
+        FlexusDirectoryType, FlexusParameter,
+        helpers::{HarvardPrivateCacheHelper, UnifiedPrivateCacheHelper},
     },
+    components::cache_hierarchy::common::{PrivateCacheLine, PrivateCacheSet},
 };
 
 pub struct BackReferencedEntry {
@@ -29,7 +60,7 @@ pub struct ExportedDirectoryEntry {
 }
 
 pub struct FlexusPrivateCacheCheckpointHelper {
-    pub caches: Vec<HarvardPerCorePrivateCacheSerdeHelper>,
+    pub caches: Vec<HarvardPrivateCacheHelper>,
     pub directory: Vec<Vec<ExportedDirectoryEntry>>,
     pub evicted_cache_lines: FxHashMap<u64, (PrivateCacheLine, u32)>,
     pub flexus_configuration: FlexusParameter,
@@ -87,7 +118,7 @@ pub fn resize_directory(
     infinite_directory: FxHashMap<u64, BackReferencedEntry>,
     directory_set: usize,
     directory_associativity: usize,
-    harvard: &mut [HarvardPerCorePrivateCacheSerdeHelper],
+    harvard: &mut [HarvardPrivateCacheHelper],
     evicted_cache_line: &mut FxHashMap<u64, (PrivateCacheLine, u32)>,
 ) -> Vec<Vec<ExportedDirectoryEntry>> {
     let mut res: Vec<Vec<(u64, BackReferencedEntry)>> =
@@ -197,7 +228,7 @@ fn render_infinite_directory(
 
 impl FlexusPrivateCacheCheckpointHelper {
     pub fn from_harvard_caches(
-        caches: Vec<HarvardPerCorePrivateCacheSerdeHelper>,
+        caches: Vec<HarvardPrivateCacheHelper>,
         flexus_configuration: &FlexusParameter,
     ) -> Self {
         let mut result = FlexusPrivateCacheCheckpointHelper {
@@ -269,7 +300,7 @@ impl FlexusPrivateCacheCheckpointHelper {
                 }
             }
 
-            let target_harvard = HarvardPerCorePrivateCacheSerdeHelper {
+            let target_harvard = HarvardPrivateCacheHelper {
                 i_cache: new_icache,
                 d_cache: new_dcache,
             };
@@ -316,12 +347,12 @@ impl FlexusPrivateCacheCheckpointHelper {
     }
 }
 
-impl UnifiedPerCorePrivateCacheSerdeHelper {
-    pub fn to_harvard_cache(self) -> HarvardPerCorePrivateCacheSerdeHelper {
+impl UnifiedPrivateCacheHelper {
+    pub fn to_harvard_cache(self) -> HarvardPrivateCacheHelper {
         // Create a harvard cache with the same size.
         let asso = self.cache[0].lines.len();
         let set = self.cache.len();
-        let mut harvard_cache = HarvardPerCorePrivateCacheSerdeHelper {
+        let mut harvard_cache = HarvardPrivateCacheHelper {
             i_cache: vec![],
             d_cache: vec![],
         };
@@ -354,7 +385,7 @@ impl UnifiedPerCorePrivateCacheSerdeHelper {
 
 impl FlexusPrivateCacheCheckpointHelper {
     pub fn from_unified_caches(
-        caches: Vec<UnifiedPerCorePrivateCacheSerdeHelper>,
+        caches: Vec<UnifiedPrivateCacheHelper>,
         flexus_configuration: &FlexusParameter,
     ) -> Self {
         let harvard_caches = caches
@@ -392,7 +423,7 @@ fn serialize_a_set(set: &PrivateCacheSet, number_of_set: usize) -> Vec<FlexusCac
         .filter(|line| line.block_id_with_v & 0x1 == 1)
         .map(|line| FlexusCacheLine {
             tag: (line.block_id_with_v >> 1) >> set_bits,
-            writable: line.modified,
+            writable: line.writeable,
             dirty: line.modified,
             ts: line.ts,
         })

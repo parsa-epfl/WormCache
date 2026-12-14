@@ -1,3 +1,34 @@
+// BSD 3-Clause License
+//
+// Copyright (c) 2024, Parallel Systems Architecture Laboratory (PARSA), EPFL.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the PARSA, EPFL
+//    nor the names of its contributors may be used to endorse or promote
+//    products derived from this software without specific prior written
+//    permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 use rand::Rng;
 use worm_cache::components::cache_hierarchy::common::ParallelLRUSharedCache;
 use worm_cache::components::cache_hierarchy::common::SharedCache;
@@ -180,17 +211,17 @@ fn test_resizable_llc() {
     }
 
     // Now, it is time to resize the cache.
-    let big_cache_serial_helper = big_cache.to_serialize_helper();
-    let small_cache_serial_helper = small_cache.to_serialize_helper();
+    let big_cache_serial_helper = big_cache.to_checkpoint_helper();
+    let small_cache_serial_helper = small_cache.to_checkpoint_helper();
 
     // convert these helpers to json Value.
     let big_cache_json = serde_json::to_value(&big_cache_serial_helper).unwrap();
     let small_cache_json = serde_json::to_value(&small_cache_serial_helper).unwrap();
 
-    use worm_cache::checkpoint::cache_hierarchy::SingleSharedCacheSerdeHelper;
-    let mut big_cache_serial_helper: SingleSharedCacheSerdeHelper =
+    use worm_cache::checkpoint::cache_hierarchy::SharedCacheHelper;
+    let mut big_cache_serial_helper: SharedCacheHelper =
         serde_json::from_value(big_cache_json).unwrap();
-    let mut small_cache_serial_helper: SingleSharedCacheSerdeHelper =
+    let mut small_cache_serial_helper: SharedCacheHelper =
         serde_json::from_value(small_cache_json).unwrap();
 
     // Resize the big cache to the small cache.
@@ -214,6 +245,8 @@ fn test_resizable_llc() {
         btb_sets: 1,
         btb_associativity: 1,
         no_resizing: false,
+        pht_sets: 1,
+        pht_associativity: 1,
     };
 
     big_cache_serial_helper.resize(&small_cache_flexus_configuration);
@@ -258,6 +291,15 @@ fn test_resize_cache_hierarchy() {
         true,
         true,
         { CORE_COUNT },
+        64,
+        32,
+        1024,
+        16,
+        32,
+        false,
+        false,
+        false,
+        false,
     >;
 
     type LargeHierarchy = ParallelMemoryHierarchy<
@@ -270,6 +312,15 @@ fn test_resize_cache_hierarchy() {
         true,
         true,
         { CORE_COUNT },
+        64,
+        32,
+        1024,
+        16,
+        32,
+        false,
+        false,
+        false,
+        false,
     >;
 
     let special_cache_line = 490;
@@ -312,6 +363,7 @@ fn test_resize_cache_hierarchy() {
             block_id: addr,
             access_type,
             is_os,
+            pc: 0,
         };
 
         small_hierarchy.access_memory_pblock_id(&request, ts);
@@ -354,6 +406,8 @@ fn test_resize_cache_hierarchy() {
         btb_sets: 1,
         btb_associativity: 1,
         no_resizing: false,
+        pht_sets: 1,
+        pht_associativity: 1,
     };
 
     process_cache_hierarchy(

@@ -29,6 +29,7 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -40,7 +41,18 @@ use serde::Serialize;
 // 3. It will be probably OK to use Mutex.
 //
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    Debug,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
 pub enum SharedCacheAccessSource {
     Core(u32),
     Device,
@@ -135,6 +147,9 @@ pub trait SharedCache {
 
     fn serialize(&self, name: &str, numa_node_id: usize);
     fn deserialize(&mut self, name: &str, numa_node_id: usize); // this is in-place deserialization.
+
+    fn serialize_shard(&self, _shard_id: usize, _name: &str, _numa_node_id: usize) {}
+    fn deserialize_shard(&mut self, _shard_id: usize, _name: &str, _numa_node_id: usize) -> bool { false }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -159,7 +174,6 @@ mod lru_shared_cache;
 // pub use replicated::ReplicatedSharedCache;
 pub use lru_shared_cache::LRUSharedCache;
 pub use lru_shared_cache::ParallelLRUSharedCache;
-pub use lru_shared_cache::SingleSharedCacheSerdeHelper;
 
 use crate::components::cache_hierarchy::CacheBlockRequest;
 

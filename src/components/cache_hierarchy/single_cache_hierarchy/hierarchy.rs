@@ -33,6 +33,8 @@ use std::cell::UnsafeCell;
 
 use zstd::{Decoder, Encoder};
 
+use rayon::prelude::*;
+
 use crate::{
     arch::AArch64,
     components::cache_hierarchy::{
@@ -57,8 +59,10 @@ pub struct SingleCacheHierarchy<MMU: AbstractMMU> {
         { parameter::SHARED_CACHE_EXCLUSIVE },
     >,
 
-    mmus: [UnsafeCell<MMU>; parameter::CORE_COUNT],
+    mmus: [UnsafeCell<MMU>; parameter::SIMULATED_CORE_COUNT],
 }
+
+unsafe impl<MMU: AbstractMMU> Sync for SingleCacheHierarchy<MMU> {}
 
 impl<MMU: AbstractMMU> SingleCacheHierarchy<MMU> {
     pub fn new() -> Self {
@@ -69,43 +73,145 @@ impl<MMU: AbstractMMU> SingleCacheHierarchy<MMU> {
     }
 
     fn serialize_mmus(&self, name: &str, numa_node_id: usize) {
-        let file =
-            std::fs::File::create(format!("{}/mmus-{}.json.zstd", name, numa_node_id)).unwrap();
-        let mut file = Encoder::new(file, 0).unwrap();
+        use crate::checkpoint::helpers::MMUsHelper;
+        use crate::parameter::USE_RKYV_SERIALIZATION;
 
-        let multiple_mmus = self
-            .mmus
-            .iter()
-            .map(|x| unsafe { (*x.get()).serialize() })
-            .collect::<Vec<_>>();
+        let mmus_helper = MMUsHelper {
+            mmus: self
+                .mmus
+                .iter()
+                .map(|x| unsafe { (*x.get()).serialize() })
+                .collect(),
+        };
 
-        serde_json::to_writer(&mut file, &serde_json::Value::Array(multiple_mmus)).unwrap();
+        if USE_RKYV_SERIALIZATION {
+            let file =
+                std::fs::File::create(format!("{}/mmus-{}.rkyv.zstd", name, numa_node_id)).unwrap();
+            let mut encoder = Encoder::new(file, 0).unwrap();
 
-        file.finish().unwrap();
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&mmus_helper).unwrap();
+            std::io::Write::write_all(&mut encoder, &bytes).unwrap();
+            encoder.finish().unwrap();
+        } else {
+            let file =
+                std::fs::File::create(format!("{}/mmus-{}.json.zstd", name, numa_node_id)).unwrap();
+            let mut encoder = Encoder::new(file, 0).unwrap();
+
+            serde_json::to_writer(&mut encoder, &mmus_helper).unwrap();
+            encoder.finish().unwrap();
+        }
     }
 
     fn deserialize_mmus(&self, name: &str, numa_node_id: usize) {
-        let file = std::fs::File::open(format!("{}/mmus-{}.json.zstd", name, numa_node_id));
+        // Try rkyv format first, fall back to JSON for backward compatibility
+        let rkyv_path = format!("{}/mmus-{}.rkyv.zstd", name, numa_node_id);
+        let json_path = format!("{}/mmus-{}.json.zstd", name, numa_node_id);
 
-        if file.is_err() {
-            println!("Cannot load the MMU state. Error: {:?}", file.err());
-            return;
-        }
+        if let Ok(file) = std::fs::File::open(&rkyv_path) {
+            // Load rkyv format
+            let mut decoder = Decoder::new(file).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut bytes).unwrap();
 
-        let file = file.unwrap();
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper = rkyv::from_bytes::<
+                crate::checkpoint::helpers::MMUsHelper,
+                rkyv::rancor::Error,
+            >(&bytes)
+            .unwrap();
 
-        let mut file = Decoder::new(file).unwrap();
-
-        let multiple_mmus: serde_json::Value = serde_json::from_reader(&mut file).unwrap();
-
-        match multiple_mmus {
-            serde_json::Value::Array(mmus) => {
-                for (i, mmu) in mmus.into_iter().enumerate() {
-                    unsafe { (*self.mmus[i].get()).deserialize(mmu) };
-                }
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[i].get()).deserialize(mmu_helper) };
             }
-            _ => panic!("Invalid format."),
+        } else if let Ok(file) = std::fs::File::open(&json_path) {
+            // Fall back to JSON format for backward compatibility
+            let decoder = Decoder::new(file).unwrap();
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper =
+                serde_json::from_reader(decoder).unwrap();
+
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[i].get()).deserialize(mmu_helper) };
+            }
+        } else {
+        }
+    }
+
+    fn serialize_mmus_worker(&self, worker_id: usize, name: &str, numa_node_id: usize) {
+        use crate::checkpoint::helpers::MMUsHelper;
+        use crate::parameter::{CHECKPOINT_POOL_SIZE, USE_RKYV_SERIALIZATION};
+
+        let cores_per_worker = self.mmus.len() / CHECKPOINT_POOL_SIZE;
+        let begin = worker_id * cores_per_worker;
+        let end = begin + cores_per_worker;
+
+        let mmus_helper = MMUsHelper {
+            mmus: self.mmus[begin..end]
+                .iter()
+                .map(|x| unsafe { (*x.get()).serialize() })
+                .collect(),
         };
+
+        if USE_RKYV_SERIALIZATION {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&mmus_helper).unwrap();
+            crate::util::write_compressed(
+                &format!(
+                    "{}/mmus-{}-worker-{}.rkyv.zstd",
+                    name, numa_node_id, worker_id
+                ),
+                &bytes,
+            );
+        } else {
+            let bytes = serde_json::to_vec(&mmus_helper).unwrap();
+            crate::util::write_compressed(
+                &format!(
+                    "{}/mmus-{}-worker-{}.json.zstd",
+                    name, numa_node_id, worker_id
+                ),
+                &bytes,
+            );
+        }
+    }
+
+    fn deserialize_mmus_worker(&self, worker_id: usize, name: &str, numa_node_id: usize) -> bool {
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
+
+        let cores_per_worker = self.mmus.len() / CHECKPOINT_POOL_SIZE;
+        let begin = worker_id * cores_per_worker;
+
+        let rkyv_path = format!(
+            "{}/mmus-{}-worker-{}.rkyv.zstd",
+            name, numa_node_id, worker_id
+        );
+        let json_path = format!(
+            "{}/mmus-{}-worker-{}.json.zstd",
+            name, numa_node_id, worker_id
+        );
+
+        if let Ok(file) = std::fs::File::open(&rkyv_path) {
+            let mut decoder = Decoder::new(file).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut bytes).unwrap();
+
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper = rkyv::from_bytes::<
+                crate::checkpoint::helpers::MMUsHelper,
+                rkyv::rancor::Error,
+            >(&bytes)
+            .unwrap();
+
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[begin + i].get()).deserialize(mmu_helper) };
+            }
+        } else if let Ok(file) = std::fs::File::open(&json_path) {
+            let decoder = Decoder::new(file).unwrap();
+            let mmus_helper: crate::checkpoint::helpers::MMUsHelper =
+                serde_json::from_reader(decoder).unwrap();
+
+            for (i, mmu_helper) in mmus_helper.mmus.into_iter().enumerate() {
+                unsafe { (*self.mmus[begin + i].get()).deserialize(mmu_helper) };
+            }
+        } else {
+            return false;
+        }
+        true
     }
 
     pub fn get_scache_warmed_set_count(&self) -> usize {
@@ -118,11 +224,23 @@ impl<MMU: AbstractMMU> SingleCacheHierarchy<MMU> {
 }
 
 impl<MMU: AbstractMMU> MemoryHierarchy for SingleCacheHierarchy<MMU> {
+    fn prefetch_blocks(&self, _request: &CacheBlockRequest, _ts: u64) {
+        unimplemented!();
+    }
+
+    fn record_access(&self, _request: &CacheBlockRequest, _ts: u64) {
+        unimplemented!();
+    }
+
+    fn evict_sms(&self, _core_id: u32, _block_id: u64) {
+        unimplemented!();
+    }
+
     fn access_memory_pblock_id(
         &self,
         request: &CacheBlockRequest,
         ts: u64,
-    ) -> CacheHierarchyAccessResult {
+    ) -> (CacheHierarchyAccessResult, (usize, usize, usize)) {
         let is_store = request.is_store();
         let is_ptw = request.is_page_walk();
         let is_fetch = request.is_instruction();
@@ -176,13 +294,16 @@ impl<MMU: AbstractMMU> MemoryHierarchy for SingleCacheHierarchy<MMU> {
             }
         }
 
-        match res {
-            SharedCacheLookupResult::Hit(_) => CacheHierarchyAccessResult::HitInSharedCache,
-            SharedCacheLookupResult::Miss => CacheHierarchyAccessResult::Miss,
-            SharedCacheLookupResult::ColdMiss => CacheHierarchyAccessResult::Miss,
-            SharedCacheLookupResult::LookupLate(_, _) => CacheHierarchyAccessResult::Unknown,
-            SharedCacheLookupResult::EvictedLate(_) => CacheHierarchyAccessResult::Miss,
-        }
+        (
+            match res {
+                SharedCacheLookupResult::Hit(_) => CacheHierarchyAccessResult::HitInSharedCache,
+                SharedCacheLookupResult::Miss => CacheHierarchyAccessResult::Miss,
+                SharedCacheLookupResult::ColdMiss => CacheHierarchyAccessResult::Miss,
+                SharedCacheLookupResult::LookupLate(_, _) => CacheHierarchyAccessResult::Unknown,
+                SharedCacheLookupResult::EvictedLate(_) => CacheHierarchyAccessResult::Miss,
+            },
+            (0, 0, 0),
+        )
     }
 
     fn translate(
@@ -221,6 +342,44 @@ impl<MMU: AbstractMMU> MemoryHierarchy for SingleCacheHierarchy<MMU> {
         self.shared_cache.deserialize(name, numa_node_id);
         println!("Deserialize MMUs");
         self.deserialize_mmus(name, numa_node_id);
+    }
+
+    fn serialize_par(&self, name: &str, numa_node_id: usize) {
+        use crate::CHECKPOINT_POOL;
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
+
+        CHECKPOINT_POOL.get().unwrap().install(|| {
+            (0..CHECKPOINT_POOL_SIZE)
+                .into_par_iter()
+                .for_each(|worker_id| {
+                    self.shared_cache
+                        .serialize_shard(worker_id, name, numa_node_id);
+                    self.serialize_mmus_worker(worker_id, name, numa_node_id);
+                });
+        });
+
+        println!("Parallel checkpoint serialization complete.");
+    }
+
+    fn deserialize_par(&mut self, name: &str, numa_node_id: usize) {
+        use crate::parameter::CHECKPOINT_POOL_SIZE;
+
+        let mut shared_cache_loaded = true;
+        let mut mmus_loaded = true;
+
+        for worker_id in 0..CHECKPOINT_POOL_SIZE {
+            shared_cache_loaded &=
+                self.shared_cache
+                    .deserialize_shard(worker_id, name, numa_node_id);
+            mmus_loaded &= self.deserialize_mmus_worker(worker_id, name, numa_node_id);
+        }
+
+        if shared_cache_loaded {
+            println!("Loaded shared cache from checkpoint");
+        }
+        if mmus_loaded {
+            println!("Loaded MMUs from checkpoint");
+        }
     }
 
     fn access_from_device_with_pa(

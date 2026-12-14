@@ -33,25 +33,30 @@ pub mod arch;
 pub mod parameter;
 
 pub mod checkpoint;
-pub mod chronic;
 pub mod components;
 pub mod debug;
+pub mod mode;
 mod qemu_api;
 mod util;
 
 pub mod timestamp;
 
 // Plugin
-use crate::chronic::chronic_behavior_init;
-use crate::chronic::on_finish_loading_snapshot;
 use crate::debug::statistics;
-use crate::debug::statistics::Statistics;
+use crate::debug::statistics::init_qemu_stat_ptr;
+use crate::debug::timing;
+use crate::mode::chronic_behavior_init;
+use crate::mode::on_finish_loading_snapshot;
 #[allow(unused_imports)]
 use components::bp::BranchPredictorPlugin;
 #[allow(unused_imports)]
 use components::cache_hierarchy::ParallelCacheHierarchyPlugin;
 #[allow(unused_imports)]
 use components::cache_hierarchy::SingleCacheHierarchyPlugin;
+#[allow(unused_imports)]
+use components::causality::CausalityDetectorPlugin;
+#[allow(unused_imports)]
+use components::communication::CommunicationRecordingPlugin;
 #[allow(unused_imports)]
 use components::instruction_frequency::InstructionFrequencyPlugin;
 #[allow(unused_imports)]
@@ -66,10 +71,23 @@ use components::wfi::WaitForInterruptCounterPlugin;
 use components::Plugin;
 use parameter::PluginList;
 use rustc_hash::FxHashMap;
-use util::get_monotonic_ts;
 
 use std::ffi;
 use std::io::Write;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+
+use rayon::ThreadPool;
+
+static CHECKPOINT_POOL: OnceLock<ThreadPool> = OnceLock::new();
+static PLUGIN_ID: AtomicU64 = AtomicU64::new(0);
+
+pub fn plugin_on_exit() {
+    let id = PLUGIN_ID.load(std::sync::atomic::Ordering::Relaxed);
+    if id != 0 {
+        unsafe { qemu_api::qemu_plugin_on_exit(id); }
+    }
+}
 
 #[unsafe(link_section = ".rodata")]
 #[unsafe(no_mangle)]
@@ -117,20 +135,17 @@ unsafe extern "C" fn savevm_cb(name: *const ffi::c_char) {
 
         let name = converted_name.unwrap();
 
-        let name = format!("{}.uarch", name);
-        // create a folder for the name.
-        std::fs::create_dir_all(&name).unwrap();
+        let par_name = format!("{}.uarch", name);
+        std::fs::create_dir_all(&par_name).unwrap();
         let current_time = std::time::SystemTime::now();
-        PluginList::serialize(&name);
-        Statistics::save_to_csv(&format!("{}/statistics.csv", name), get_monotonic_ts());
-        timestamp::serialize(&name);
-
-        let elapsed_time = std::time::SystemTime::now()
+        timestamp::serialize(&par_name);
+        PluginList::serialize_par(&par_name);
+        let par_elapsed = std::time::SystemTime::now()
             .duration_since(current_time)
             .unwrap()
             .as_millis();
 
-        println!("Serialized the plugin data in {} ms.", elapsed_time);
+        println!("Serialized the plugin data in {} ms.", par_elapsed);
     }
 }
 
@@ -139,11 +154,11 @@ unsafe extern "C" fn loadvm_cb(name: *const ffi::c_char) {
     unsafe {
         let name = ffi::CStr::from_ptr(name).to_str().unwrap();
         let folder_name = format!("{}.uarch", name);
-        PluginList::deserialize(&folder_name);
+        PluginList::deserialize_par(&folder_name);
 
         // Handling the timestamp.
         timestamp::initialize();
-        crate::chronic::on_loading_snapshot(&name);
+        crate::mode::on_loading_snapshot(&name);
         timestamp::deserialize(&folder_name);
     }
 
@@ -201,18 +216,45 @@ unsafe extern "C" fn qemu_plugin_install(
         qemu_api::qemu_plugin_register_atexit_cb(id, Some(qemu_plugin_exit), std::ptr::null_mut());
         qemu_api::qemu_plugin_register_savevm_cb(Some(savevm_cb));
         qemu_api::qemu_plugin_register_loadvm_cb(Some(loadvm_cb));
+        PLUGIN_ID.store(id, std::sync::atomic::Ordering::Relaxed);
         PluginList::init(id, &options);
+
+        CHECKPOINT_POOL
+            .set(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(parameter::CHECKPOINT_POOL_SIZE)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+
+        // Initialize QEMU statistics pointers for all cores
+        for core_id in 0..parameter::CORE_COUNT {
+            init_qemu_stat_ptr(core_id as u32);
+        }
+
+        debug::noc_traffic::init();
 
         chronic_behavior_init(&options);
 
         if parameter::ENABLE_STATISTICS {
             debug::statistics::create_thread_for_periodic_log();
+            // register a callback to save statistics to a certain file
+            assert!(qemu_api::qemu_plugin_register_save_statistics_callback(
+                Some(debug::save_statistics_to_certain_file)
+            ));
+            // register a callback to allow QEMU to record events.
+            assert!(qemu_api::qemu_plugin_register_record_statistics_cb(Some(
+                debug::statistics::qemu_record_certain_statistics
+            )));
         }
 
         // Dump the PARAMETER_RS to a log file.
         let mut log_file = std::fs::File::create("parameter.rs").unwrap();
         log_file.write_all(PARAMETER_RS.as_bytes()).unwrap();
         drop(log_file);
+
+        timing::init_simulation_start();
 
         0
     }

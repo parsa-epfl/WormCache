@@ -1,5 +1,35 @@
+// BSD 3-Clause License
+//
+// Copyright (c) 2024, Parallel Systems Architecture Laboratory (PARSA), EPFL.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the PARSA, EPFL
+//    nor the names of its contributors may be used to endorse or promote
+//    products derived from this software without specific prior written
+//    permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 use rustc_hash::FxHashMap as HashMap;
-use serde::{Deserialize, Serialize};
 
 use crate::debug::statistics::{EventType, Statistics};
 use crate::{arch, parameter};
@@ -9,7 +39,7 @@ use super::{
     tlb::{self, AddressSpaceID, TLB},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 #[repr(align(64))]
 pub struct OrdinaryMMU<
     ARCH: arch::ISA,
@@ -312,11 +342,30 @@ impl<
         self.stlb.lookup(vpn, asid, ts, is_instruction)
     }
 
-    fn serialize(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap()
+    fn serialize(&self) -> crate::checkpoint::helpers::MMUHelper {
+        use crate::checkpoint::helpers::*;
+
+        crate::checkpoint::helpers::MMUHelper::OrdinaryMMU(OrdinaryMMUHelper {
+            itlb: self.itlb.to_checkpoint_helper(),
+            dtlb: self.dtlb.to_checkpoint_helper(),
+            stlb: self.stlb.to_checkpoint_helper(),
+            htbl_2mb: HugeTLBHelper::from_hashmap(&self.htbl_2mb),
+            htlb_1gb: HugeTLBHelper::from_hashmap(&self.htlb_1gb),
+        })
     }
 
-    fn deserialize(&mut self, value: serde_json::Value) {
-        *self = serde_json::from_value(value).unwrap();
+    fn deserialize(&mut self, value: crate::checkpoint::helpers::MMUHelper) {
+        use crate::checkpoint::helpers::MMUHelper;
+
+        match value {
+            MMUHelper::OrdinaryMMU(helper) => {
+                self.itlb = TLB::from_checkpoint_helper(helper.itlb);
+                self.dtlb = TLB::from_checkpoint_helper(helper.dtlb);
+                self.stlb = TLB::from_checkpoint_helper(helper.stlb);
+                self.htbl_2mb = helper.htbl_2mb.into_hashmap();
+                self.htlb_1gb = helper.htlb_1gb.into_hashmap();
+            }
+            _ => panic!("Expected OrdinaryMMU helper, got different variant"),
+        }
     }
 }

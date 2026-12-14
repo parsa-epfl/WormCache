@@ -39,11 +39,15 @@ pub trait Plugin: Send + Sync {
 
     fn serialize(name: &str);
     fn deserialize(name: &str);
+
+    fn serialize_par(_name: &str) {}
+    fn deserialize_par(_name: &str) {}
 }
 
 pub mod bp;
 pub mod cache_hierarchy;
-
+pub mod causality;
+pub mod communication;
 pub mod instruction_frequency;
 pub mod pw_log;
 pub mod touch_once;
