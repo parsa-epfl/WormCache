@@ -151,8 +151,12 @@ unsafe extern "C" fn event_loop_callback() {
 
             let timing_json = format!("{}_ckpt_time.json", SNAPSHOT_PREFIX.get().unwrap());
             crate::debug::timing::print_time_breakdown(&timing_json);
-            crate::plugin_on_exit();
-            std::process::exit(0);
+
+            // Single-node: exit(0)s inside (every snapshot already on disk). Multi-node: the final
+            // snapshot above only ARMED the checkpoint; PDES writes it at the next quantum boundary
+            // and then drives the coordinated exit, so this returns and we must NOT exit here (that
+            // premature exit drops the last snapshot).
+            qemu_api::qemu_plugin_pdes_fw_complete();
         }
     }
 }

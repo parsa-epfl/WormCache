@@ -984,6 +984,12 @@ unsafe extern "C" {
     pub fn qemu_plugin_register_flushing_local_tlb_cb(cb: qemu_plugin_flushing_local_tlb_t)
     -> bool;
 }
+unsafe extern "C" {
+    pub fn qemu_plugin_notify_fully_warmed();
+}
+unsafe extern "C" {
+    pub fn qemu_plugin_pdes_fw_complete();
+}
 pub type qemu_plugin_on_deliver_interrupt_cb_t =
     ::std::option::Option<unsafe extern "C" fn(vcpu_idx: u32)>;
 unsafe extern "C" {

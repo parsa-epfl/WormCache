@@ -83,7 +83,7 @@ unsafe extern "C" fn vcpu_mem_access(
 
             let ts = get_ts();
 
-            if parameter::MEASURE_HALF_OF_CORES && vcpu_idx >= parameter::CORE_COUNT as u32 / 2 {
+            if vcpu_idx >= parameter::REAL_CORE_COUNT as u32 {
                 return;
             } else {
                 (*PLUGIN).access_memory_with_va_and_pa(
@@ -130,7 +130,7 @@ unsafe extern "C" fn vcpu_insn_exec(
 
         let ts = get_ts();
 
-        if parameter::MEASURE_HALF_OF_CORES && vcpu_idx >= parameter::CORE_COUNT as u32 / 2 {
+        if vcpu_idx >= parameter::REAL_CORE_COUNT as u32 {
             return;
         } else {
             (*PLUGIN).access_memory_with_va(
@@ -174,7 +174,7 @@ unsafe extern "C" fn vcpu_invalid_tlb(
             unreachable!()
         };
 
-        if parameter::MEASURE_HALF_OF_CORES && vcpu_idx >= parameter::CORE_COUNT as u32 / 2 {
+        if vcpu_idx >= parameter::REAL_CORE_COUNT as u32 {
             // (*DUMMY_PLUGIN).flush_mmu(vcpu_idx - parameter::CORE_COUNT as u32 / 2, info);
         } else {
             (*PLUGIN).flush_mmu(vcpu_idx, info);
@@ -202,15 +202,11 @@ impl super::super::Plugin for ParallelCacheHierarchyPlugin {
                     .unwrap_or(&"1.0".to_string())
                     .clone();
                 let warm_ratio: f64 = warm_ratio.parse().unwrap();
-                let raw_ckpt_fmt = options
-                    .get("raw_ckpt_fmt")
-                    .map(|x| x.parse::<bool>().unwrap())
-                    .unwrap_or(false);
                 println!(
-                    "Pure fill mode is enabled. The cache will be warmed up with the prefix: {}, warm ratio: {}, raw_ckpt_fmt: {}",
-                    prefix, warm_ratio, raw_ckpt_fmt
+                    "Pure fill mode is enabled. The cache will be warmed up with the prefix: {}, warm ratio: {}",
+                    prefix, warm_ratio
                 );
-                pure_fill::init(&prefix, warm_ratio, raw_ckpt_fmt);
+                pure_fill::init(&prefix, warm_ratio);
             }
         }
 
@@ -326,7 +322,7 @@ impl super::super::Plugin for ParallelCacheHierarchyPlugin {
     fn serialize(name: &str) {
         unsafe {
             (*PLUGIN).serialize(name, 0);
-            // if parameter::MEASURE_HALF_OF_CORES {
+            // if parameter::REAL_CORE_COUNT < parameter::CORE_COUNT {
             // (*DUMMY_PLUGIN).serialize(name, 1);
             // }
         }
@@ -335,7 +331,7 @@ impl super::super::Plugin for ParallelCacheHierarchyPlugin {
     fn deserialize(name: &str) {
         unsafe {
             (*PLUGIN).deserialize(name, 0);
-            // if parameter::MEASURE_HALF_OF_CORES {
+            // if parameter::REAL_CORE_COUNT < parameter::CORE_COUNT {
             // (*DUMMY_PLUGIN).deserialize(name, 1);
             // }
         }
