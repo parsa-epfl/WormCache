@@ -44,7 +44,7 @@ pub const CORE_COUNT: usize = 64;
 /**
  * REAL_CORE_COUNT
  *
- * The phantom/real split — the SINGLE knob. Cores [0, REAL_CORE_COUNT) are real: warmed by the cache
+ * The phantom/real split. Cores [0, REAL_CORE_COUNT) are real: warmed by the cache
  * hierarchy + branch predictor, and serialised into the checkpoint. Cores [REAL_CORE_COUNT, CORE_COUNT)
  * are phantom — modelled by nothing. This one value sizes the warming structures (so it drives the
  * checkpoint content) AND gates the warming callbacks, so the two can never diverge.

@@ -8,7 +8,7 @@ This is a **submodule** of the QFlex simulator. The parent repo lives at `..`; i
 
 A **Rust QEMU plugin** (`libworm_cache.so`, cdylib) that models long-term microarchitectural state — caches, TLBs, branch predictor — during the **functional warming phase**. On savevm events, it serialises that warm state to disk; those checkpoints are later read by [Flexus](../flexus/) at the start of the timing phase so long-lived µarch state survives the QEMU swap.
 
-It is loaded by [fw-qemu](../fw-qemu/) (the "fast" QEMU) via the standard QEMU `-plugin` flag during phases 2–3. It is **not** loaded into the timing QEMU and is **not** part of Flexus.
+It is loaded by [fw-qemu](../fw-qemu/) (the "fast" QEMU) via the standard QEMU `-plugin` flag during phases 2–3. The timing QEMU loads it too (`mode=timing`, see `commands/qemu.py`); it is **not** part of Flexus.
 
 ## Role in QFlex
 
@@ -25,10 +25,10 @@ WormCache captures the **long-term** state. Per-sampling-unit short-term state (
 
 | Path | Purpose |
 |---|---|
-| `src/lib.rs` | Plugin entry points: `qemu_plugin_version`, `vcpu_tb_trans`, `savevm_cb`, `init_plugin` FFI stubs. |
+| `src/lib.rs` | Plugin entry points: `qemu_plugin_version`, `vcpu_tb_trans`, `savevm_cb`, `qemu_plugin_install`. |
 | `src/parameter.rs` | Compile-time constants (`CORE_COUNT`, cache/TLB dimensions, feature flags). **Regenerated per experiment** by [../commands/jinja_loaders/](../commands/jinja_loaders/) from `templates/parameter.rs.j2` before each rebuild — the checked-in file is just a template default. |
 | `src/plugin/` | Wrappers around QEMU's plugin C API (per-core instrumentation, TB translation hooks, the `QEMUPlugin` trait). |
-| `src/components/` | Functional models: `cache_hierarchy/` (LRU L1d/L1i/L2/shared, MSI w/ directory), `bp/` (branch predictor), `wfi/`, `touch_once/`, `trace/`, `instruction_frequency/`, `page_walk_logger/`. |
+| `src/components/` | Functional models: `cache_hierarchy/` (LRU L1d/L1i/L2/shared, MSI w/ directory), `bp/` (branch predictor), `wfi/`, `touch_once/`, `trace/`, `instruction_frequency/`, `pw_log/`, `causality/`, `communication/`. |
 | `src/checkpoint/` | Serialisation of warm state to JSON (caches, TLB entries, directory state, frontend state, vtime per core). Also produces a `checkpoint_conversion` binary the parent uses to fold these into Flexus configuration. |
 | `src/mode/` | The plugin modes: `normal`, `warm` (periodic FW snapshots: init_threshold/interval/count), `pure_fill` and `communication`. |
 | `src/qemu_api.rs` | bindgen wrappers around fw-qemu's `include/qemu/qemu-plugin.h`; the PDES externs at its end are hand-added and must be kept after a regeneration. |
@@ -36,7 +36,6 @@ WormCache captures the **long-term** state. Per-sampling-unit short-term state (
 | `plugin_helper/` | Cargo workspace member; helpers for plugin registration and IPC. |
 | `Cargo.toml` | Rust 2024 edition. Key deps: `serde_json`, `dashmap` (concurrent per-core state), `bitvec`, `zstd` (checkpoint compression), `perf-event`, `hdrhistogram`. |
 | `tests/`, `benches/`, `misc/` | Test fixtures, benchmarks, helpers. |
-| `qemu-plugin.h` | A symlink — see "stale path" gotcha below. |
 
 ## Build
 
@@ -55,7 +54,7 @@ Release profile keeps debug symbols (`debug = true` in Cargo.toml's `profile.rel
 Loaded as a standard QEMU plugin from QFlex's run scripts:
 
 ```
--plugin lib/libworm_cache.so,mode={normal|warm|ff},init_threshold=N,interval=N,count=N,prefix="...",init_index=N,no_qemu_snapshot=bool,snapshot_format={zstd|incremental|incremental_first_base}
+-plugin lib/libworm_cache.so,mode={normal|warm|pure_fill|timing},init_threshold=N,interval=N,count=N,prefix="...",init_index=N,no_qemu_snapshot=bool,snapshot_format={zstd|incremental|incremental_first_base}
 ```
 
 Args are parsed from the plugin arg string (key=value, comma-separated) — see `src/plugin/`.
@@ -67,8 +66,7 @@ The `mode=...` string is consumed in two places:
 - **`src/mode/mod.rs`** — selects the periodic-snapshot driver behaviour:
   - `normal` (default) — no periodic snapshots.
   - `warm` — sampling phase. Periodic snapshots on the FW timeline at `interval`-tick granularity, stop after `count` snapshots.
-  - `ff` — fast-forward variant (similar to warm; differences are localised in `src/mode/`).
-- **`src/components/cache_hierarchy/parallel_hierarchy/mod.rs:183`** — separately, `mode=pure_fill` switches the cache hierarchy into an initial cold-fill warming run that loads the working set from a previous snapshot (controlled by `prefix` and `warm_ratio`). This is independent of the mode driver.
+- **`src/components/cache_hierarchy/parallel_hierarchy/mod.rs`** — separately, `mode=pure_fill` switches the cache hierarchy into an initial cold-fill warming run that loads the working set from a previous snapshot (controlled by `prefix` and `warm_ratio`). This is independent of the mode driver.
 
 So *"mode"* overloads two semantics depending on which component reads it.
 
@@ -107,5 +105,5 @@ These are read by Flexus via the parent's `checkpoint_conversion` binary, which 
 - [../CLAUDE.md](../CLAUDE.md) — qflex root: four-phase pipeline, sampling vocabulary (population / sample / sampling unit), `ExperimentContext`.
 - [../fw-qemu/CLAUDE.md](../fw-qemu/CLAUDE.md) — the fast QEMU that loads this plugin via `-plugin` during phases 2–3.
 - [../flexus/CLAUDE.md](../flexus/CLAUDE.md) — the timing model that consumes the checkpoints this plugin emits.
-- [../timing-qemu/CLAUDE.md](../timing-qemu/CLAUDE.md) — timing QEMU (the binary Flexus runs in; **does not** load this plugin).
+- [../timing-qemu/CLAUDE.md](../timing-qemu/CLAUDE.md) — timing QEMU (the binary Flexus runs in; loads this plugin in `mode=timing`).
 - [../timing-qemu/middleware/CLAUDE.md](../timing-qemu/middleware/CLAUDE.md) — QEMU↔Flexus IPC shim used in the timing phase, after the FW checkpoints from this plugin are loaded.
